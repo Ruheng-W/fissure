@@ -450,72 +450,13 @@ def propose_connected_leaf_splits(
 ) -> List[np.ndarray]:
     """
     Deterministic graph-connected top-down split proposals on S1 leaf C:
-    1. Coifman-Lafon (alpha=1/2) Fiedler Cheeger sweep-cuts (top 3 non-trivial eigenvectors, pinned v0).
-    2. Marchenko-Pastur spiked-PC 1D 2-means cuts strictly above the MP bulk edge.
+    Marchenko-Pastur spiked-PC 1D 2-means cuts strictly above the MP bulk edge
+    (Stage 1 already builds the full Markov-flow graph hierarchy on W1, so Stage 2
+    checks only orthogonal covariance spikes that Phase A contraction may have merged).
     """
     n, D = X1_leaf.shape
     proposals: List[np.ndarray] = []
-    if n < 36:
-        return proposals
-
-    # 1. Connected Fiedler sweep-cuts (handles disconnected components cleanly; runs Fiedler on LCC if tiny outliers)
-    n_comp, comp = sp.csgraph.connected_components(W1_leaf, directed=False)
-    run_fiedler_idx = np.arange(n, dtype=np.int32)
-    if n_comp > 1:
-        vals, cnts = np.unique(comp, return_counts=True)
-        big_c = vals[np.argmax(cnts)]
-        mc = comp == big_c
-        if min(int(mc.sum()), n - int(mc.sum())) >= 8:
-            proposals.append(mc)
-        else:
-            run_fiedler_idx = np.where(mc)[0].astype(np.int32)
-
-    if len(run_fiedler_idx) >= 36 and (n_comp == 1 or len(proposals) == 0):
-        W_lcc = W1_leaf if len(run_fiedler_idx) == n else W1_leaf[run_fiedler_idx][:, run_fiedler_idx].tocsr()
-        nl = W_lcc.shape[0]
-        d0 = np.asarray(W_lcc.sum(axis=1)).ravel()
-        d0_is = np.where(d0 > 1e-15, 1.0 / np.sqrt(np.maximum(d0, 1e-15)), 0.0)
-        Wh = sp.diags(d0_is) @ W_lcc @ sp.diags(d0_is)
-        d1 = np.asarray(Wh.sum(axis=1)).ravel()
-        d1_is = np.where(d1 > 1e-15, 1.0 / np.sqrt(np.maximum(d1, 1e-15)), 0.0)
-        L_sym = sp.eye(nl, format="csr") - (sp.diags(d1_is) @ Wh @ sp.diags(d1_is))
-        L_sym = 0.5 * (L_sym + L_sym.T)
-        k_e = min(4, nl - 1)
-        try:
-            if nl <= 160:
-                evals, evecs = np.linalg.eigh(L_sym.toarray())
-                vecs = [d1_is * evecs[:, j] for j in range(1, k_e)]
-            else:
-                evals, evecs = eigsh(
-                    L_sym, k=k_e, which="SM", v0=_deterministic_v0(nl), tol=1e-4, maxiter=400
-                )
-                ord_e = np.argsort(evals)
-                vecs = [d1_is * evecs[:, ord_e[j]] for j in range(1, k_e)]
-            tot_vol = float(d0.sum())
-            for vec in vecs:
-                if vec[int(np.argmax(np.abs(vec)))] < 0:
-                    vec = -vec
-                best_phi, best_m = 1e9, None
-                for thr in list(np.quantile(vec, np.linspace(0.10, 0.90, 9))) + [0.0]:
-                    m = vec <= thr
-                    na = int(m.sum())
-                    if min(na, nl - na) < 10:
-                        continue
-                    ia_l, ib_l = np.where(m)[0], np.where(~m)[0]
-                    cut = float(W_lcc[ia_l][:, ib_l].sum())
-                    va = float(d0[ia_l].sum())
-                    phi = cut / max(min(va, tot_vol - va), 1e-12)
-                    if phi < best_phi:
-                        best_phi, best_m = phi, m
-                if best_m is not None:
-                    full_m = np.zeros(n, dtype=bool)
-                    full_m[run_fiedler_idx[best_m]] = True
-                    if _is_connected_bipartition(W1_leaf, full_m, lcc_min=lcc_min):
-                        proposals.append(full_m)
-        except Exception:
-            pass
-
-    # 2. Connected Marchenko-Pastur spiked-PC cuts
+    # Connected Marchenko-Pastur spiked-PC cuts strictly above MP bulk edge
     if D >= 3 and n >= 40:
         Xc = X1_leaf.astype(np.float64) - X1_leaf.mean(axis=0, dtype=np.float64)
         cov = (Xc.T @ Xc) / n

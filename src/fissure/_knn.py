@@ -204,7 +204,7 @@ def _build_cpu_voronoi(
 
 
 def _ivf_knn_cpu(X: np.ndarray, k: int, n_probe: int = 28) -> Tuple[np.ndarray, np.ndarray]:
-    """Deterministic Voronoi-IVF CPU k-NN for N > 36,000, D > 8."""
+    """Deterministic Voronoi-IVF CPU k-NN for N > 75,000, D > 8."""
     X32 = np.ascontiguousarray(X, dtype=np.float32)
     N, D = X32.shape
     k = min(k, N - 1)
@@ -304,7 +304,7 @@ def _exact_knn_query_cpu(
 def _ivf_knn_query_cpu(
     X_ref: np.ndarray, X_query: np.ndarray, k: int, n_probe: int = 28
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Deterministic Voronoi-IVF CPU query for large X_ref (> 36,000, D > 8)."""
+    """Deterministic Voronoi-IVF CPU query for large X_ref (> 75,000, D > 8)."""
     Xr = np.ascontiguousarray(X_ref, dtype=np.float32)
     Xq = np.ascontiguousarray(X_query, dtype=np.float32)
     Nr, D = Xr.shape

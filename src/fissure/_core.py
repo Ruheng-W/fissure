@@ -282,8 +282,6 @@ class Fissure:
 
         M_eff = max(M_cand, int(math.ceil(N1 / float(k_g))))
         alpha_per_merge = (0.5 / (math.log(max(N, 10)) ** 2)) / float(max(1, M_eff))
-        z_rare_sep = math.sqrt(2.0 * math.log(max(N, 10)))
-        z_rare_sym = math.sqrt(math.log(max(N, 10)))
         scale_1hop = k_g * k_g
 
         def get_s1_idx(node_list: List[int]) -> np.ndarray:
@@ -408,7 +406,9 @@ class Fissure:
                     if scale_b > 0.0 and scale_sym > 0.0 and math.isfinite(scale_sym):
                         sep_b = (med_b2 - med_a2) / scale_b
                         sep_sym = (med_b2 - med_a2) / scale_sym
-                        if sep_b >= z_rare_sep and sep_sym >= z_rare_sym:
+                        z_b_hi = math.sqrt(2.0 * math.log(max(nb2, 10)))
+                        z_b_lo = math.sqrt(math.log(max(nb2, 10)))
+                        if sep_b >= z_b_hi and sep_sym >= z_b_lo:
                             if is_disconn:
                                 return True, "iso_rare", sep_b
                             W_aa = W2[idx_a2][:, idx_a2]
@@ -524,7 +524,7 @@ class Fissure:
 
             queue = [(get_s1_idx(cl), get_s2_idx(cl)) for cl in active_clusters[root_m]]
 
-        # Stage 2: Graph-connected Fiedler + Marchenko-Pastur spiked-PC divisive check on surviving leaves
+        # Stage 2: Graph-connected Marchenko-Pastur spiked-PC divisive check on surviving leaves
         final_leaf_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
         alpha_div = (0.5 / (math.log(max(N, 10)) ** 2)) / float(max(M_eff, 12 * len(queue)))
 
@@ -551,7 +551,7 @@ class Fissure:
                 ia2, ib2 = idx2_v[m2], idx2_v[~m2]
                 if min(len(ia1), len(ib1), len(ia2), len(ib2)) < 10:
                     continue
-                ok, _, score = test_index_pair(ia1, ib1, ia2, ib2, alpha_div, allow_rare_key=False)
+                ok, _, score = test_index_pair(ia1, ib1, ia2, ib2, alpha_div, allow_rare_key=True)
                 if ok and score > best_score:
                     best_score = score
                     best_split = (ia1, ib1, ia2, ib2)

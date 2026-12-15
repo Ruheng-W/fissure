@@ -80,6 +80,11 @@ def rnd(x, nd):
     return str(Decimal(repr(float(x))).quantize(Decimal(1).scaleb(-nd), rounding=ROUND_HALF_UP))
 
 
+def pct(x, nd=0):
+    """A fraction as a percentage, rounded half up on its exact decimal value."""
+    return str((Decimal(repr(float(x))) * 100).quantize(Decimal(1).scaleb(-nd), rounding=ROUND_HALF_UP))
+
+
 def f3(x):
     return rnd(x, 3)
 
@@ -152,7 +157,7 @@ def plate1(D, SC, BL, out):
             elif r["k_pred"] == 1 and r.get("noise_frac", 0) == 0:
                 fc, txt, tc = NAVY, "1", "white"
             elif r.get("noise_frac", 0) >= 0.5:
-                fc, txt, tc = "#E4E4E4", f"{100 * r['noise_frac']:.0f}%", "#444444"
+                fc, txt, tc = "#E4E4E4", f"{pct(r['noise_frac'])}%", "#444444"
             else:
                 t = min(1.0, np.log10(r["k_pred"]) / np.log10(60))
                 fc = tuple(np.array([1.0, 0.95, 0.86]) * (1 - t) + np.array([0.90, 0.63, 0.13]) * t)
@@ -176,7 +181,7 @@ def plate1(D, SC, BL, out):
     rare_ids = [k for k in np.argsort(np.bincount(yt)) if k != giant]
     scatter_all(axD, emb, many_colors(L["k_pred"], 11)[z["y_leiden"]], s=0.8, alpha=0.75)
     head(axD, "Leiden", GOLD_INK, f"{L['k_pred']} clusters reported")
-    axD.text(0.97, 0.03, f"largest piece: {100 * L['giant_dom_frac']:.0f}% of\nthe big population\nARI {f3(L['ari'])}",
+    axD.text(0.97, 0.03, f"largest piece: {pct(L['giant_dom_frac'])}% of\nthe big population\nARI {f3(L['ari'])}",
              transform=axD.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
     axD.set_xlabel(f"UMAP, all {n:,} points", fontsize=6.6, color="#555555", loc="left")
     panel_title(axD, "D", "A single big population is cut apart", dx=-2)
@@ -240,10 +245,10 @@ def plate1(D, SC, BL, out):
         axE.annotate(txt, xy=c, xytext=(dx, dy), textcoords="offset points", ha=ha, va=va, fontsize=6.6, color=col,
                      fontweight="normal" if tk in missed else "bold", path_effects=HALO, zorder=5)
     head(axE, "FISSURE", NAVY, f"{F['k_pred']} clusters reported")
-    axE.text(0.97, 0.03, f"big population: {100 * F['giant_dom']:.0f}%\nin one piece\nARI {f3(F['ari'])}\nrare-group F1 {f3(F['rare_f1'])}",
+    axE.text(0.97, 0.03, f"big population: {pct(F['giant_dom'])}%\nin one piece\nARI {f3(F['ari'])}\nrare-group F1 {f3(F['rare_f1'])}",
              transform=axE.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
     gx, gy = emb[yt == giant].mean(0)
-    axE.text(gx, gy, f"one population\n({100 * (yt == giant).sum() / n:.1f}% of points)", ha="center", va="center",
+    axE.text(gx, gy, f"one population\n({pct((yt == giant).sum() / n, 1)}% of points)", ha="center", va="center",
              fontsize=6.4, color="#666666")
     words = ["none", "one", "two", "three", "four", "five", "six"]
     nfound = len(rare_ids) - len(missed)
@@ -277,7 +282,7 @@ def plate1(D, SC, BL, out):
     a, b = M["atlas_1M_20cls_rare"], M["atlas_10M_20cls_rare"]
     axF2.plot([a["N"], b["N"]], [a["time_s"], b["time_s"]], "-o", color=NAVY, lw=1.6, ms=4.5)
     axF2.plot([a["N"], b["N"]], [a["time_s"], a["time_s"] * b["N"] / a["N"]], "--", color=GREY, lw=0.8)
-    axF2.text(1.25e7, 82, "linear", fontsize=6.3, color=GREY, ha="left", va="center")
+    axF2.text(1.25e7, a["time_s"] * b["N"] / a["N"], "linear", fontsize=6.3, color=GREY, ha="left", va="center")
     axF2.set_xscale("log"); axF2.set_yscale("log")
     axF2.set_xlim(5e5, 2.4e7); axF2.set_ylim(2.5, 130)
     axF2.set_xticks([1e6, 1e7], ["1M", "10M"]); axF2.set_yticks([10, 100], ["10", "100"])
@@ -285,7 +290,7 @@ def plate1(D, SC, BL, out):
     axF2.set_xlabel("Points (20 groups, rarest 0.05%)"); axF2.set_ylabel("GPU seconds\n(log scale)")
     axF2.annotate(f"{rnd(a['time_s'], 1)} s\n{rnd(a['peak_vram_gb'], 1)} GB", xy=(a["N"], a["time_s"]), xytext=(0, 6),
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="bottom", ha="center")
-    axF2.annotate(f"{rnd(b['time_s'], 1)} s\n{rnd(b['peak_vram_gb'], 1)} GB", xy=(b["N"], b["time_s"]), xytext=(-2, -7),
+    axF2.annotate(f"{rnd(b['time_s'], 1)} s\n{rnd(b['peak_vram_gb'], 1)} GB", xy=(b["N"], b["time_s"]), xytext=(9, -8),
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="top", ha="center")
     axF2.text(-0.12, 1.1, f"ARI {f3(a['ari'])}, rare F1 {f3(a['rare_0.05pct_f1'])} at both sizes",
               transform=axF2.transAxes, fontsize=6.5, color=INK)
@@ -406,14 +411,14 @@ def plate2(D, SC, BL, out):
     axD1.text(0.99, ib + 0.4, f"rare-type F1: {f3(mb['fissure_gpu']['rare_f1'])} (Leiden {f3(mb['leiden_res_1.0']['rare_f1'])})",
               fontsize=6.0, color=NAVY, ha="right", va="center")
     axD2.text(1.0, first_blind - 0.33, "held out in v0.1.0", fontsize=6.3, color="#666666", ha="right", va="center")
-    hd = sorted(100 * methods_for(SC, BL, r[0])[0]["hdbscan_15"]["noise_frac"] for r in REAL
+    hd = sorted(methods_for(SC, BL, r[0])[0]["hdbscan_15"]["noise_frac"] for r in REAL
                 if "hdbscan_15" in methods_for(SC, BL, r[0])[0])
     hs = [Line2D([], [], marker="o", ls="", ms=6, mfc=NAVY, mec="white", label="FISSURE (no settings)"),
           Line2D([], [], marker="o", ls="", ms=5, mfc=GOLD, mec="white", label="Leiden, default resolution 1.0"),
           Line2D([], [], color=GOLD, lw=2.6, alpha=0.35, label="Leiden, resolutions 0.2 to 5"),
           Line2D([], [], marker="o", ls="", ms=3.6, mfc=GREY, mec="white", label="Louvain"),
           Line2D([], [], marker="s", ls="", ms=3.4, mfc=GREY, mec="white", label="PhenoGraph"),
-          Line2D([], [], marker="D", ls="", ms=3.2, mfc="white", mec=GREY, mew=0.8, label=f"HDBSCAN ({hd[0]:.0f}\u2013{hd[-1]:.0f}% unassigned)")]
+          Line2D([], [], marker="D", ls="", ms=3.2, mfc="white", mec=GREY, mew=0.8, label=f"HDBSCAN ({pct(hd[0])}\u2013{pct(hd[-1])}% unassigned)")]
     fig.legend(handles=hs, loc="lower left", bbox_to_anchor=(0.03, 0.005), ncol=3, fontsize=6.5,
                handletextpad=0.5, columnspacing=1.4, labelspacing=0.5)
     axD1.annotate("D", xy=(0, 1), xycoords="axes fraction", xytext=(-108, 7), textcoords="offset points",
@@ -465,18 +470,18 @@ def plate2(D, SC, BL, out):
     O = SC["online_predict_and_ood"]
     rate = sorted(v["predict_cells_per_s"] for v in O.values())
     auc = sorted(v["ood_novelty_auroc"] for v in O.values())
-    agree = sorted(100 * v["self_predict_agreement"] for v in O.values())
+    agree = sorted(v["self_predict_agreement"] for v in O.values())
     unchanged = not any(v["ref_mutated"] for v in O.values())
     y0 = 0.158
-    fig.text(0.675, y0, "Adding new points to a finished clustering", fontsize=7.4, fontweight="bold", color=INK)
-    facts = [(f"{rate[0] / 1e3:.0f}k\u2013{rate[1] / 1e3:.0f}k", "points assigned\nper second"),
-             (f"{agree[0]:.2f}\u2013{agree[1]:.2f}%", "fitted points given\ntheir own label again"),
-             (f"{auc[0]:.2f}\u2013{auc[1]:.2f}", "AUROC flagging\nunseen classes")]
+    fig.text(0.655, y0, "Adding new points to a finished clustering", fontsize=7.4, fontweight="bold", color=INK)
+    facts = [(f"{rnd(rate[0] / 1e3, 0)}k\u2013{rnd(rate[-1] / 1e3, 0)}k", "points assigned\nper second"),
+             (f"{pct(agree[0], 2)}\u2013{pct(agree[-1], 2)}%", "fitted points given\ntheir own label again"),
+             (f"{rnd(auc[0], 2)}\u2013{rnd(auc[-1], 2)}", "AUROC flagging\nunseen classes")]
     for i, (big, small) in enumerate(facts):
-        x = 0.675 + [0, 0.105, 0.232][i]
+        x = 0.655 + [0, 0.103, 0.228][i]
         fig.text(x, y0 - 0.043, big, fontsize=8.0, color=NAVY, fontweight="bold")
         fig.text(x, y0 - 0.053, small, fontsize=6.3, color="#444444", va="top", linespacing=1.25)
-    fig.text(0.675, 0.052, "Hydra cells, digits" +
+    fig.text(0.655, 0.052, "Hydra cells, digits" +
              ("; fitted clustering unchanged" if unchanged else ""), fontsize=6.3,
              color="#666666", va="top")
 

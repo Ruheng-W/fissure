@@ -88,7 +88,7 @@ def generate_synthetic_suite(seed: int = 42):
         mu = np.zeros(D, dtype=np.float32)
         pcs = rng.choice(D, size=5, replace=False)
         mu[pcs] = 3.05 * g_std[pcs]
-        X_l.append(mu[None, :] + rng.standard_normal((sz, D)).astype(np.float32) * (0.8 * g_std[None, :]))
+        X_l.append(mu[None, :] + rng.standard_normal((sz, D)).astype(np.float32) * (0.70 * g_std[None, :]))
         y_l.append(np.full(sz, idx, dtype=np.int32))
     X_re = np.vstack(X_l)
     y_re = np.concatenate(y_l)
