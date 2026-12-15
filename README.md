@@ -86,7 +86,7 @@ fissure.tl.predict(adata_query, adata)         # Writes labels, confidence, and 
 
 All timings below are warmed wall-clock measurements on an NVIDIA H100 80GB GPU and multi-core CPU against `leidenalg` (`RBConfigurationVertexPartition` across `res = 0.2, 0.5, 1.0, 2.0, 5.0`), `igraph` Louvain, `HDBSCAN` (`min_cluster_size=15`), and `PhenoGraph` (`k=30`). Raw verified JSON scorecards live in [`benchmarks/final_scorecard.json`](benchmarks/final_scorecard.json) and [`benchmarks/baselines_dev.json`](benchmarks/baselines_dev.json), and [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) reproduces the synthetic and evaluation protocol.
 
-![Null Calibration and Resolution Limit](https://raw.githubusercontent.com/openevidence/fissure/main/figures/fig1_null_and_resolution_limit.png)
+![Null Calibration and Resolution Limit](figures/fig1_null_and_resolution_limit.png)
 
 ### 1. Null Calibration (Truth $K = 1$, Zero Fake Clusters)
 
@@ -115,7 +115,7 @@ All timings below are warmed wall-clock measurements on an NVIDIA H100 80GB GPU 
 
 ### 3. Real High-Dimensional, Single-Cell & Sealed Blind Held-Out Benchmarks
 
-![Real and Blind Single-Cell Benchmarks](https://raw.githubusercontent.com/openevidence/fissure/main/figures/fig2_benchmarks_and_blind_eval.png)
+![Real and Blind Single-Cell Benchmarks](figures/fig2_benchmarks_and_blind_eval.png)
 
 | Dataset ($N$, true $K$) | FISSURE (0 params) | Leiden `res=1.0` | Leiden `0.2–5.0` ARI range | Louvain | PhenoGraph | HDBSCAN (`mcs=15`) |
 |---|---|---|---|---|---|---|
