@@ -1,5 +1,7 @@
 # FISSURE
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fissure/blob/main/paper/FISSURE.pdf)
+
 **Parameter-Free Multiscale Statistical-Flow Hierarchical Clustering for Single-Cell and High-Dimensional Data**
 
 FISSURE is a first-principles replacement for Leiden and Louvain clustering. Instead of optimizing a flat modularity objective with an arbitrary, hand-tuned `resolution` scalar, FISSURE builds a deterministic multiscale hierarchy via Markov-flow contraction and certifies every cluster boundary on a held-out sample split using nonparametric multiscale valley inference and self-calibrated isoperimetric conductance.
