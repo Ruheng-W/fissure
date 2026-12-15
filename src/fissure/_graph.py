@@ -263,13 +263,15 @@ def _markov_escape_contraction_step(
 
 
 def build_self_stopping_flow_tree(
-    W: sp.csr_matrix, max_super: int = 512
+    W: sp.csr_matrix, X: np.ndarray | None = None, max_super: int = 512
 ) -> Tuple[np.ndarray, int, np.ndarray, np.ndarray]:
     """
     Multiscale Markov-Flow Supernode Tree:
     - Phase A: alternates top-half Markov-escape contraction (stopping when max single-neighbor
       escape < 0.40 and K <= max_super) with 2-step Markov-flow boundary refinement on W.
-    - Phase B: exact greedy Markov-escape agglomerative tree over the resulting Km supernodes.
+    - Phase B: exact symmetric normalized conductance W(A,B) / sqrt(vol_A * vol_B) agglomerative
+      tree over the Km supernodes (preventing asymmetric chip-by-chip boundary absorption), with
+      nearest Euclidean centroid linkage when remaining components are disconnected.
     """
     N = W.shape[0]
     labels = np.arange(N, dtype=np.int32)
@@ -318,7 +320,12 @@ def build_self_stopping_flow_tree(
     W_m.setdiag(0.0)
     W_m.eliminate_zeros()
     vol_m = np.bincount(micro_labels, weights=deg, minlength=Km).astype(np.float64)
-    sz_m = np.bincount(micro_labels, minlength=Km).astype(np.int32)
+    sz_m = np.bincount(micro_labels, minlength=Km).astype(np.int64)
+    cents = None
+    if X is not None:
+        sums = np.zeros((Km, X.shape[1]), dtype=np.float64)
+        np.add.at(sums, micro_labels, X.astype(np.float64))
+        cents = sums / np.maximum(sz_m[:, None], 1)
 
     W_dense = W_m.toarray()
     active = np.ones(Km, dtype=bool)
@@ -333,15 +340,23 @@ def build_self_stopping_flow_tree(
             break
         W_sub = W_dense[np.ix_(act_idx, act_idx)]
         v_sub = vol_m[act_idx]
-        S_mat = W_sub / np.maximum(np.minimum(v_sub[:, None], v_sub[None, :]), 1e-12)
+        # Symmetric normalized conductance W(A,B)/sqrt(vol_A * vol_B) prevents giant-vs-chip cannibalism
+        S_mat = W_sub / np.maximum(np.sqrt(v_sub[:, None] * v_sub[None, :]), 1e-12)
         np.fill_diagonal(S_mat, -1.0)
         fb = int(np.argmax(S_mat))
         ia_l, ib_l = fb // len(act_idx), fb % len(act_idx)
         best_sc = float(S_mat[ia_l, ib_l])
         a, b = int(act_idx[ia_l]), int(act_idx[ib_l])
         if best_sc <= 0.0:
-            ord_s = np.argsort(sz_m[act_idx], kind="mergesort")
-            a, b = int(act_idx[ord_s[0]]), int(act_idx[ord_s[1]])
+            if cents is not None:
+                c_sub = cents[act_idx]
+                d2 = np.sum((c_sub[:, None, :] - c_sub[None, :, :]) ** 2, axis=2)
+                np.fill_diagonal(d2, np.inf)
+                fb_d = int(np.argmin(d2))
+                a, b = int(act_idx[fb_d // len(act_idx)]), int(act_idx[fb_d % len(act_idx)])
+            else:
+                ord_s = np.argsort(sz_m[act_idx], kind="mergesort")
+                a, b = int(act_idx[ord_s[0]]), int(act_idx[ord_s[1]])
             best_sc = 0.0
         if a > b:
             a, b = b, a
@@ -352,8 +367,11 @@ def build_self_stopping_flow_tree(
         W_dense[a, :] += W_dense[b, :]
         W_dense[:, a] += W_dense[:, b]
         W_dense[a, a] = 0.0
+        new_sz = sz_m[a] + sz_m[b]
+        if cents is not None:
+            cents[a] = (cents[a] * sz_m[a] + cents[b] * sz_m[b]) / max(new_sz, 1)
         vol_m[a] += vol_m[b]
-        sz_m[a] += sz_m[b]
+        sz_m[a] = new_sz
         active[b] = False
         comp_node[a] = next_node
         next_node += 1

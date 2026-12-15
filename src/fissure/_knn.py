@@ -400,17 +400,17 @@ def _ivf_knn_gpu(X: np.ndarray, k: int, n_probe: int = 16) -> Tuple[np.ndarray, 
     batch = 65536
     for _ in range(3):
         c_norm2 = (centroids * centroids).sum(dim=1)
-        new_sum = torch.zeros((M, D), dtype=torch.float32, device=device)
-        new_cnt = torch.zeros(M, dtype=torch.float32, device=device)
+        new_sum = torch.zeros((M, D), dtype=torch.float64, device=device)
+        new_cnt = torch.zeros(M, dtype=torch.float64, device=device)
         for s in range(0, N, batch):
             e = min(s + batch, N)
             d2 = x_norm2[s:e, None] + c_norm2[None, :] - 2.0 * (X_t[s:e] @ centroids.T)
             lbl = torch.argmin(d2, dim=1)
             assign[s:e] = lbl
-            new_sum.index_add_(0, lbl, X_t[s:e])
-            new_cnt.index_add_(0, lbl, torch.ones(e - s, dtype=torch.float32, device=device))
+            new_sum.index_add_(0, lbl, X_t[s:e].to(torch.float64))
+            new_cnt.index_add_(0, lbl, torch.ones(e - s, dtype=torch.float64, device=device))
         ne = new_cnt > 0
-        centroids[ne] = new_sum[ne] / new_cnt[ne, None]
+        centroids[ne] = (new_sum[ne] / new_cnt[ne, None]).to(torch.float32)
 
     ord_c = torch.argsort(assign)
     counts = torch.bincount(assign[ord_c], minlength=M)
@@ -496,17 +496,17 @@ def _ivf_knn_query_gpu(
     batch = 65536
     for _ in range(3):
         c_norm2 = (centroids * centroids).sum(dim=1)
-        new_sum = torch.zeros((M, D), dtype=torch.float32, device=device)
-        new_cnt = torch.zeros(M, dtype=torch.float32, device=device)
+        new_sum = torch.zeros((M, D), dtype=torch.float64, device=device)
+        new_cnt = torch.zeros(M, dtype=torch.float64, device=device)
         for s in range(0, Nr, batch):
             e = min(s + batch, Nr)
             d2 = r_norm2[s:e, None] + c_norm2[None, :] - 2.0 * (Xr[s:e] @ centroids.T)
             lbl = torch.argmin(d2, dim=1)
             assign_r[s:e] = lbl
-            new_sum.index_add_(0, lbl, Xr[s:e])
-            new_cnt.index_add_(0, lbl, torch.ones(e - s, dtype=torch.float32, device=device))
+            new_sum.index_add_(0, lbl, Xr[s:e].to(torch.float64))
+            new_cnt.index_add_(0, lbl, torch.ones(e - s, dtype=torch.float64, device=device))
         ne = new_cnt > 0
-        centroids[ne] = new_sum[ne] / new_cnt[ne, None]
+        centroids[ne] = (new_sum[ne] / new_cnt[ne, None]).to(torch.float32)
 
     ord_r = torch.argsort(assign_r)
     off_r = torch.zeros(M + 1, dtype=torch.int64, device=device)
@@ -579,7 +579,7 @@ def compute_knn(X: np.ndarray, k: int, device: str = "auto") -> Tuple[np.ndarray
         if N <= 100_000:
             return _exact_knn_gpu(X, k)
         return _ivf_knn_gpu(X, k)
-    if D > 8 and N > 36_000:
+    if D > 8 and N > 75_000:
         return _ivf_knn_cpu(X, k)
     return _exact_knn_cpu(X, k)
 
@@ -594,6 +594,6 @@ def query_knn(
         if Nr <= 100_000:
             return _exact_knn_query_gpu(X_ref, X_query, k)
         return _ivf_knn_query_gpu(X_ref, X_query, k)
-    if D > 8 and Nr > 36_000 and X_query.shape[0] > 2_000:
+    if D > 8 and Nr > 75_000 and X_query.shape[0] > 2_000:
         return _ivf_knn_query_cpu(X_ref, X_query, k)
     return _exact_knn_query_cpu(X_ref, X_query, k)

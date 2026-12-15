@@ -9,6 +9,7 @@ Every number drawn is read from final_scorecard.json and baselines_dev.json
 every point of its dataset; nothing is subsampled.
 """
 import argparse
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 
@@ -74,8 +75,13 @@ def head(ax, name, color, sub):
     ax.annotate(sub, xytext=(0, 3.5), fontsize=6.6, color=INK, **kw)
 
 
+def rnd(x, nd):
+    """Round half up on the decimal value as written in the JSON (0.3705 -> 0.371)."""
+    return str(Decimal(repr(float(x))).quantize(Decimal(1).scaleb(-nd), rounding=ROUND_HALF_UP))
+
+
 def f3(x):
-    return f"{x:.3f}"
+    return rnd(x, 3)
 
 
 # ---------------------------------------------------------------- plate 1
@@ -200,20 +206,39 @@ def plate1(D, SC, BL, out):
         axE.scatter(emb[mk, 0], emb[mk, 1], s=9, facecolors="none", edgecolors="#555555", linewidths=0.5,
                     rasterized=True, zorder=3)
         used[tk] = (emb[mk].mean(0), "#555555")
+    fig.canvas.draw()
+    tr = axE.transData.transform
+    cents = {tk: tr(c) for tk, (c, _) in used.items()}
+    rare_px = tr(emb[yf != gf])
+    cands = [((9, 0), "left", "center"), ((-9, 0), "right", "center"), ((0, 8), "center", "bottom"), ((0, -8), "center", "top")]
+    (ax0, ay0), (ax1, ay1) = tr((axE.get_xlim()[0], axE.get_ylim()[0])), tr((axE.get_xlim()[1], axE.get_ylim()[1]))
+    px = fig.dpi / 72.0
+    placed = []
     for tk, (c, col) in used.items():
         share = 100 * (yt == tk).sum() / n
-        others = [o for t, (o, _) in used.items() if t != tk]
-        near = min(others, key=lambda o: np.hypot(*(o - c)))
-        left = near[0] > c[0]                       # label on the side away from the nearest neighbour
-        if not left and c[0] > xhi - 0.2 * (xhi - xlo):
-            left = True
-        if tk in missed:
-            axE.annotate(f"{share:.2f}%, missed", xy=c, xytext=(0, 7), textcoords="offset points", ha="center",
-                         va="bottom", fontsize=6.4, color=col, path_effects=HALO, zorder=5)
-            continue
-        axE.annotate(f"{share:.2f}%", xy=c, xytext=(-9 if left else 9, 0), textcoords="offset points",
-                     ha="right" if left else "left", va="center", fontsize=6.6, color=col,
-                     fontweight="bold", path_effects=HALO, zorder=5)
+        txt = f"{rnd(share, 2)}%" + (", missed" if tk in missed else "")
+        wpx, hpx = 0.62 * 6.6 * len(txt) * px, 8 * px
+        own = np.hypot(*(rare_px - cents[tk]).T) < 1e-9
+        best, bscore = cands[0], -np.inf
+        for (dx, dy), ha, va in cands:               # label where it is farthest from every other rare point
+            x0 = cents[tk][0] + dx * px - (wpx if ha == "right" else wpx / 2 if ha == "center" else 0)
+            y0 = cents[tk][1] + dy * px - (hpx if va == "top" else hpx / 2 if va == "center" else 0)
+            if x0 < ax0 + 4 or x0 + wpx > ax1 - 4 or y0 < ay0 + 4 or y0 + hpx > ay1 - 4:
+                continue
+            ddx = np.maximum(0, np.maximum(x0 - rare_px[:, 0], rare_px[:, 0] - x0 - wpx))
+            ddy = np.maximum(0, np.maximum(y0 - rare_px[:, 1], rare_px[:, 1] - y0 - hpx))
+            dist = np.hypot(ddx, ddy)
+            mine = np.hypot(*(rare_px - cents[tk]).T) < 12 * px
+            score = dist[~mine].min() if (~mine).any() else 0
+            for bx, by, bw, bh in placed:            # and clear of labels already placed
+                gap = np.hypot(max(0, bx - x0 - wpx, x0 - bx - bw), max(0, by - y0 - hpx, y0 - by - bh))
+                score = min(score, gap)
+            if score > bscore:
+                best, bscore, bbox = ((dx, dy), ha, va), score, (x0, y0, wpx, hpx)
+        (dx, dy), ha, va = best
+        placed.append(bbox)
+        axE.annotate(txt, xy=c, xytext=(dx, dy), textcoords="offset points", ha=ha, va=va, fontsize=6.6, color=col,
+                     fontweight="normal" if tk in missed else "bold", path_effects=HALO, zorder=5)
     head(axE, "FISSURE", NAVY, f"{F['k_pred']} clusters reported")
     axE.text(0.97, 0.03, f"big population: {100 * F['giant_dom']:.0f}%\nin one piece\nARI {f3(F['ari'])}\nrare-group F1 {f3(F['rare_f1'])}",
              transform=axE.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
@@ -258,9 +283,9 @@ def plate1(D, SC, BL, out):
     axF2.set_xticks([1e6, 1e7], ["1M", "10M"]); axF2.set_yticks([10, 100], ["10", "100"])
     axF2.minorticks_off()
     axF2.set_xlabel("Points (20 groups, rarest 0.05%)"); axF2.set_ylabel("GPU seconds\n(log scale)")
-    axF2.annotate(f"{a['time_s']:.1f} s\n{a['peak_vram_gb']:.1f} GB", xy=(a["N"], a["time_s"]), xytext=(0, 6),
+    axF2.annotate(f"{rnd(a['time_s'], 1)} s\n{rnd(a['peak_vram_gb'], 1)} GB", xy=(a["N"], a["time_s"]), xytext=(0, 6),
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="bottom", ha="center")
-    axF2.annotate(f"{b['time_s']:.1f} s\n{b['peak_vram_gb']:.1f} GB", xy=(b["N"], b["time_s"]), xytext=(-2, -7),
+    axF2.annotate(f"{rnd(b['time_s'], 1)} s\n{rnd(b['peak_vram_gb'], 1)} GB", xy=(b["N"], b["time_s"]), xytext=(-2, -7),
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="top", ha="center")
     axF2.text(-0.12, 1.1, f"ARI {f3(a['ari'])}, rare F1 {f3(a['rare_0.05pct_f1'])} at both sizes",
               transform=axF2.transAxes, fontsize=6.5, color=INK)
@@ -331,8 +356,8 @@ def plate2(D, SC, BL, out):
         parts = ([f"{m} digit{'s' if m > 1 else ''} absorbed into another"] if m else []) + \
                 ([f"{sp} extra piece{'s' if sp > 1 else ''} (shades)"] if sp else [])
         return "; ".join(parts) if parts else "one cluster per digit"
-    head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   NMI {f3(F['nmi'])}")
-    head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   NMI {f3(L['nmi'])}")
+    head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters  ARI {f3(F['ari'])}  NMI {f3(F['nmi'])}  {rnd(F['time_s'], 2)} s")
+    head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters  ARI {f3(L['ari'])}  NMI {f3(L['nmi'])}  {rnd(L['time_s'], 2)} s")
     axA.set_xlabel(f"all {len(z['emb']):,} images, {n_true} digits\n{note(fm, fs)}", fontsize=6.6, color="#555555",
                    loc="left", linespacing=1.4)
     axB.set_xlabel(f"UMAP, coloured by majority digit\n{note(lm, ls_)}", fontsize=6.6, color="#555555",
@@ -349,11 +374,11 @@ def plate2(D, SC, BL, out):
                                            "#882255", "#44AA99")]
     scatter_all(axC1, z["emb"], match_colors(z["y_fissure"], z["y_true"], pal), s=1.1, alpha=0.75)
     scatter_all(axC2, z["emb"], match_colors(z["y_leiden"], z["y_true"], pal), s=1.1, alpha=0.75)
-    head(axC1, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   {F['time_s']:.2f} s")
-    head(axC2, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   {L['time_s']:.2f} s")
+    head(axC1, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   {rnd(F['time_s'], 2)} s")
+    head(axC2, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   {rnd(L['time_s'], 2)} s")
     axC1.set_xlabel(f"UMAP, all {len(z['emb']):,} cells; {len(np.unique(z['y_true']))} annotated types",
                     fontsize=6.6, color="#555555", loc="left")
-    panel_title(axC1, "C", "Held-out human pancreas")
+    panel_title(axC1, "C", "Human pancreas")
 
     # D: scorecard
     ny = len(REAL)
@@ -376,7 +401,11 @@ def plate2(D, SC, BL, out):
         ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"]); ax.set_xlabel(lab)
         ax.spines["left"].set_visible(False); ax.tick_params(axis="y", length=0)
     axD1.set_yticks(range(ny), [r[1] for r in REAL]); axD2.set_yticks([])
-    axD2.text(1.0, first_blind - 0.33, "held out until the end", fontsize=6.3, color="#666666", ha="right", va="center")
+    ib = [r[0] for r in REAL].index("pbmc3k")
+    mb, _ = methods_for(SC, BL, "pbmc3k")
+    axD1.text(0.99, ib + 0.4, f"rare-type F1: {f3(mb['fissure_gpu']['rare_f1'])} (Leiden {f3(mb['leiden_res_1.0']['rare_f1'])})",
+              fontsize=6.0, color=NAVY, ha="right", va="center")
+    axD2.text(1.0, first_blind - 0.33, "held out in v0.1.0", fontsize=6.3, color="#666666", ha="right", va="center")
     hd = sorted(100 * methods_for(SC, BL, r[0])[0]["hdbscan_15"]["noise_frac"] for r in REAL
                 if "hdbscan_15" in methods_for(SC, BL, r[0])[0])
     hs = [Line2D([], [], marker="o", ls="", ms=6, mfc=NAVY, mec="white", label="FISSURE (no settings)"),
@@ -413,13 +442,13 @@ def plate2(D, SC, BL, out):
                  zorder=4 if s.startswith("fissure") else 2)
         ends[s] = (x[-1], y[-1], c, name)
     axE.set_xscale("log"); axE.set_yscale("log")
-    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.08, 90)
+    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.08, 120)
     axE.set_xticks([1e4, 1e5, 1e6, 1e7], ["10k", "100k", "1M", "10M"])
     axE.set_yticks([0.1, 1, 10], ["0.1", "1", "10"]); axE.minorticks_off()
     axE.set_xlabel("Points clustered (log scale)"); axE.set_ylabel("Seconds (log scale)")
-    off = {"fissure_gpu": (-30, -14, "center", "top"), "fissure_cpu": (6, -4, "left", "center"),
-           "leiden_res_1.0": (6, 1, "left", "center"), "phenograph": (-6, 4, "right", "bottom"),
-           "hdbscan_15": (6, 5, "left", "center")}
+    off = {"fissure_gpu": (-30, -14, "center", "top"), "fissure_cpu": (6, 3, "left", "bottom"),
+           "leiden_res_1.0": (6, 0, "left", "center"), "phenograph": (-6, 4, "right", "bottom"),
+           "hdbscan_15": (6, -2, "left", "top")}
     axE.text(1.3e6, 4.9, "FISSURE, GPU", fontsize=6.5, color=NAVY, fontweight="bold", ha="center", va="top")
     for s, (x, y, c, name) in ends.items():
         if s == "fissure_gpu":

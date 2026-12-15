@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import scipy.sparse as sp
 from scipy.cluster.hierarchy import fcluster
+from scipy.special import ndtri
 
 from ._graph import (
     build_median_shell_graph,
@@ -142,8 +143,8 @@ def _megascale_voronoi_coarsen(
         batch = 32768
         for _ in range(3):
             c_norm2 = (centroids * centroids).sum(dim=1)
-            new_sum = torch.zeros((M, D), dtype=torch.float32, device=dev)
-            new_cnt = torch.zeros(M, dtype=torch.float32, device=dev)
+            new_sum = torch.zeros((M, D), dtype=torch.float64, device=dev)
+            new_cnt = torch.zeros(M, dtype=torch.float64, device=dev)
             for s in range(0, N, batch):
                 e = min(s + batch, N)
                 xb = X_t[s:e]
@@ -158,10 +159,10 @@ def _megascale_voronoi_coarsen(
                     best_d2[imp] = mv[imp]
                     best_lbl[imp] = mi[imp] + cs
                 assign[s:e] = best_lbl.to(torch.int32)
-                new_sum.index_add_(0, best_lbl, xb)
-                new_cnt.index_add_(0, best_lbl, torch.ones(e - s, dtype=torch.float32, device=dev))
+                new_sum.index_add_(0, best_lbl, xb.to(torch.float64))
+                new_cnt.index_add_(0, best_lbl, torch.ones(e - s, dtype=torch.float64, device=dev))
             ne = new_cnt > 0
-            centroids[ne] = new_sum[ne] / new_cnt[ne, None]
+            centroids[ne] = (new_sum[ne] / new_cnt[ne, None]).to(torch.float32)
 
         assign_np = assign.cpu().numpy()
         uniq, inv = np.unique(assign_np, return_inverse=True)
@@ -241,18 +242,12 @@ class Fissure:
         W1, _, _, _, _ = build_median_shell_graph(X1, k_graph=k_g, device=dev)
         deg1 = np.asarray(W1.sum(axis=1)).ravel()
 
-        micro1, Km, merges, _ = build_self_stopping_flow_tree(W1, max_super=512)
+        micro1, Km, merges, _ = build_self_stopping_flow_tree(W1, X=X1, max_super=512)
 
         # 3. Held-out S2 median-shell graph (used ONLY for Key 2 conductance/spacing) + frozen 1-NN map s2_to_s1
         W2, _, _, rho2, _ = build_median_shell_graph(X2, k_graph=k_g, device=dev)
         s2_to_s1, _ = query_knn(X1, X2, k=1, device=dev)
         s2_to_s1 = s2_to_s1[:, 0]
-
-        # Precompute reverse lookup: for each S1 node u, the S2 indices mapped to u via frozen s2_to_s1
-        s2_by_s1_ord = np.argsort(s2_to_s1, kind="mergesort").astype(np.int32)
-        s2_by_s1_keys = s2_to_s1[s2_by_s1_ord]
-        s2_s1_starts = np.searchsorted(s2_by_s1_keys, np.arange(N1, dtype=np.int32), side="left")
-        s2_s1_ends = np.searchsorted(s2_by_s1_keys, np.arange(N1, dtype=np.int32), side="right")
 
         def map_s1_subset_to_s2(s1_subset: np.ndarray) -> np.ndarray:
             """Map an S1-frozen node set strictly to its corresponding S2 points via frozen s2_to_s1."""
@@ -288,6 +283,7 @@ class Fissure:
         M_eff = max(M_cand, int(math.ceil(N1 / float(k_g))))
         alpha_per_merge = (0.5 / (math.log(max(N, 10)) ** 2)) / float(max(1, M_eff))
         z_rare_sep = math.sqrt(2.0 * math.log(max(N, 10)))
+        z_rare_sym = math.sqrt(math.log(max(N, 10)))
         scale_1hop = k_g * k_g
 
         def get_s1_idx(node_list: List[int]) -> np.ndarray:
@@ -323,10 +319,9 @@ class Fissure:
                 na1, nb1 = nb1, na1
                 na2, nb2 = nb2, na2
 
-            # STRICT S1-FROZEN COLLAR (ZERO S2 -> S1 GATING!):
-            # Only restrict to a 1-hop seam collar when BOTH sides exceed scale_1hop AND the seam
-            # is a genuine macroscopic interface on S1 (len(ka1) >= scale_1hop and len(kb1) >= scale_1hop),
-            # preventing 10 stray bridge edges across an 8-sigma chasm from throwing away 96% of the clusters!
+            # Strictly S1-frozen adaptive seam collar (determined solely on S1 via phi1_ab >= 0.001):
+            # Uses 2-hop collar within canonical 6*k_g^2 Moore budget (retaining cores of mid-sized
+            # biological clusters) and 1-hop above; S2 points map strictly via frozen 1-NN s2_to_s1.
             pa1, pb1 = idx_a1, idx_b1
             pa2, pb2 = idx_a2, idx_b2
             W1_ab = W1[idx_a1][:, idx_b1]
@@ -336,16 +331,21 @@ class Fissure:
                 phi1_ab = cut1 / max(vol1_min, 1e-12)
                 if phi1_ab >= 0.001:
                     coo1 = W1_ab.tocoo()
-                    ka1 = h_hop_mask(W1[idx_a1][:, idx_a1], np.unique(coo1.row), 1)
-                    kb1 = h_hop_mask(W1[idx_b1][:, idx_b1], np.unique(coo1.col), 1)
-                    min_col = 10
-                    if len(ka1) >= min_col and len(kb1) >= min_col:
-                        cand_pa1, cand_pb1 = idx_a1[ka1], idx_b1[kb1]
-                        cand_pa2 = map_s1_subset_to_s2(cand_pa1)
-                        cand_pb2 = map_s1_subset_to_s2(cand_pb1)
-                        if len(cand_pa2) >= 10 and len(cand_pb2) >= 10:
-                            pa1, pb1 = cand_pa1, cand_pb1
-                            pa2, pb2 = cand_pa2, cand_pb2
+                    W1_aa = W1[idx_a1][:, idx_a1]
+                    W1_bb = W1[idx_b1][:, idx_b1]
+                    ka2h = h_hop_mask(W1_aa, np.unique(coo1.row), 2)
+                    kb2h = h_hop_mask(W1_bb, np.unique(coo1.col), 2)
+                    if len(ka2h) + len(kb2h) <= 6 * scale_1hop:
+                        ka1, kb1 = ka2h, kb2h
+                    else:
+                        ka1 = h_hop_mask(W1_aa, np.unique(coo1.row), 1)
+                        kb1 = h_hop_mask(W1_bb, np.unique(coo1.col), 1)
+                    if len(ka1) >= 10 and len(kb1) >= 10:
+                        pa1, pb1 = idx_a1[ka1], idx_b1[kb1]
+                        pa2 = map_s1_subset_to_s2(pa1)
+                        pb2 = map_s1_subset_to_s2(pb1)
+                        if min(len(pa2), len(pb2)) < 5:
+                            return False, "small", 0.0
 
             pa1_f = pa1[:: max(1, len(pa1) // 512)]
             pb1_f = pb1[:: max(1, len(pb1) // 512)]
@@ -371,7 +371,7 @@ class Fissure:
             if (not is_enclosing) and T_lin > crit:
                 # Conjunction with S1-frozen Fiedler-Ordered Smooth Intrinsic Arc-Length coordinate
                 # (gated strictly on S1 connectivity W1_ab.nnz > 0, never on W2!)
-                if min(len(pa1), len(pb1)) >= 36 and W1_ab.nnz > 0 and (len(pa1) + len(pb1) <= 3000):
+                if min(len(pa1), len(pb1)) >= 20 and W1_ab.nnz > 0 and (len(pa1) + len(pb1) <= 3000):
                     p1_cat = np.concatenate([pa1, pb1])
                     W1_col = W1[p1_cat][:, p1_cat].tocsr()
                     X1_col = X1[p1_cat]
@@ -385,8 +385,10 @@ class Fissure:
                     return True, "dw", min(T_lin, T_s)
                 return True, "dw", T_lin
 
-            # Key 2 (ISO-RG): Self-calibrated isoperimetric conductance key for ultra-rare islands (<5% of bulk B)
-            if allow_rare_key and na2 >= 7 and nb2 >= 20 * na2:
+            # Key 2 (ISO-RG): Self-calibrated opposite-tail quantile + tail-anchor Cheeger ball null
+            W2_ab = W2[idx_a2][:, idx_b2]
+            is_disconn = (W1_ab.nnz == 0) and (W2_ab.nnz == 0)
+            if allow_rare_key and ((na2 >= 7 and nb2 >= max(4 * na2, 10 * k_g)) or (is_disconn and na2 >= 5)):
                 Xa1_full = X1[idx_a1[:: max(1, na1 // 512)]]
                 Xb1_full = X1[idx_b1[:: max(1, nb1 // 512)]]
                 w_full = schaefer_strimmer_fisher_axis(Xa1_full, Xb1_full)
@@ -396,27 +398,36 @@ class Fissure:
                     med_b2 = float(np.median(zb2_f))
                     mad_a2 = 1.4826 * float(np.median(np.abs(za2_f - med_a2)))
                     mad_b2 = 1.4826 * float(np.median(np.abs(zb2_f - med_b2)))
-                    scale_sym = max(mad_a2, mad_b2)
-                    if scale_sym > 0.0 and math.isfinite(scale_sym):
-                        sep_z = (med_b2 - med_a2) / scale_sym
-                        is_compact = (mad_a2 <= 1.5 * max(mad_b2, 1e-12))
-                        if is_compact and sep_z >= z_rare_sep:
-                            W2_ab = W2[idx_a2][:, idx_b2]
+                    # Empirical opposite-tail Gaussian-equivalent scale of bulk B (auto-calibrates heavy tails!)
+                    p_tail = min(0.01, max(3.0 / float(nb2), 1e-4))
+                    z_pt = float(ndtri(1.0 - p_tail))
+                    tail_b = max(0.0, float(np.quantile(zb2_f, 1.0 - p_tail)) - med_b2) / max(z_pt, 1.0)
+                    tail_a = max(0.0, med_a2 - float(np.quantile(za2_f, 0.10))) / 1.2815515655446004
+                    scale_b = max(mad_b2, tail_b)
+                    scale_sym = max(mad_a2, tail_a, scale_b)
+                    if scale_b > 0.0 and scale_sym > 0.0 and math.isfinite(scale_sym):
+                        sep_b = (med_b2 - med_a2) / scale_b
+                        sep_sym = (med_b2 - med_a2) / scale_sym
+                        if sep_b >= z_rare_sep and sep_sym >= z_rare_sym:
+                            if is_disconn:
+                                return True, "iso_rare", sep_b
                             W_aa = W2[idx_a2][:, idx_a2]
                             cut_ab = float(W2_ab.sum())
                             phi_a = cut_ab / max(cut_ab + float(W_aa.sum()), 1e-12)
-                            if phi_a < 0.35:
+                            if phi_a < 0.50:
                                 na_bucket = int(2 ** round(math.log2(max(8, na2))))
                                 ckey = (cache_key_b, nb2, na_bucket)
                                 if cache_key_b is not None and ckey in ball_null_cache:
                                     _, min_b = ball_null_cache[ckey]
                                 else:
                                     W_bb = W2[idx_b2][:, idx_b2].tocsr()
-                                    med_b, min_b = isoperimetric_ball_null_B(W_bb, na2, n_trials=9)
+                                    med_b, min_b = isoperimetric_ball_null_B(
+                                        W_bb, na2, X_B=X2[idx_b2], rho_B=rho2[idx_b2], n_trials=12
+                                    )
                                     if cache_key_b is not None:
                                         ball_null_cache[ckey] = (med_b, min_b)
-                                if phi_a < 0.35 * min_b:
-                                    return True, "iso_rare", sep_z
+                                if phi_a < 0.50 * min_b:
+                                    return True, "iso_rare", sep_b
             return False, "merge", T_lin
 
         # Stage 1: Bottom-up active-cluster certification over the Km-1 supernode merges
@@ -519,7 +530,7 @@ class Fissure:
 
         while queue:
             idx1, idx2 = queue.pop(0)
-            if len(idx1) < 40 or len(idx2) < 40 or n_div >= 64:
+            if len(idx1) < 40 or len(idx2) < 40:
                 final_leaf_pairs.append((idx1, idx2))
                 continue
             W1_leaf = W1[idx1][:, idx1].tocsr()
@@ -572,11 +583,16 @@ class Fissure:
                 for _ in range(3):
                     Y = P_full @ Y
                 lp = np.argmax(Y, axis=1).astype(np.int32)
-                u = np.unique(lp)
-                rm = np.zeros(int(u.max()) + 1, dtype=np.int32)
-                rm[u] = np.arange(len(u), dtype=np.int32)
-                labels_full = rm[lp]
-                K = len(u)
+            else:
+                Y = sp.csr_matrix((np.ones(N, dtype=np.float32), (np.arange(N), labels_full)), shape=(N, K))
+                for _ in range(3):
+                    Y = (P_full @ Y).tocsr()
+                lp = np.asarray(Y.argmax(axis=1)).ravel().astype(np.int32)
+            u = np.unique(lp)
+            rm = np.zeros(int(u.max()) + 1, dtype=np.int32)
+            rm[u] = np.arange(len(u), dtype=np.int32)
+            labels_full = rm[lp]
+            K = len(u)
 
         if K > 1:
             cnts = np.bincount(labels_full, minlength=K)

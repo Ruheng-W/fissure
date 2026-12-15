@@ -356,10 +356,19 @@ def smooth_intrinsic_arc_length(
     return s2, s_lo, s_hi
 
 
-def isoperimetric_ball_null_B(W_B: sp.csr_matrix, n_a: int, n_trials: int = 9) -> Tuple[float, float]:
+def isoperimetric_ball_null_B(
+    W_B: sp.csr_matrix,
+    n_a: int,
+    X_B: Optional[np.ndarray] = None,
+    rho_B: Optional[np.ndarray] = None,
+    n_trials: int = 12,
+) -> Tuple[float, float]:
     """
     Self-calibrated empirical Cheeger isoperimetric conductance profile Phi_B(n_a)
-    measured strictly inside bulk B (including B's 2-sweep graph-diameter endpoints).
+    measured strictly inside bulk B, anchoring at:
+      (1) B's 2-sweep graph-diameter endpoints (calibrating 1D trajectories & manifolds),
+      (2) B's farthest Euclidean-radius & sparsest-spacing tail points (calibrating heavy tails),
+      (3) stratified degree-ordered anchors across B.
     Returns (median_phi, min_phi).
     """
     n_b = W_B.shape[0]
@@ -374,14 +383,18 @@ def isoperimetric_ball_null_B(W_B: sp.csr_matrix, n_a: int, n_trials: int = 9) -
         d2 = dijkstra(W_B, directed=False, indices=e1, unweighted=True)
         fin2 = np.where(np.isfinite(d2))[0]
         e2 = int(fin2[np.argmax(d2[fin2])])
-        endpoints = list(dict.fromkeys([e1, e2, s0]))
+        anchors = [e1, e2, s0]
     else:
-        endpoints = [s0]
+        anchors = [s0]
+    if X_B is not None:
+        med_B = np.median(X_B.astype(np.float64), axis=0)
+        rad2 = np.sum((X_B.astype(np.float64) - med_B[None, :]) ** 2, axis=1)
+        anchors.extend(np.argsort(-rad2, kind="mergesort")[:3].tolist())
+    if rho_B is not None:
+        anchors.extend(np.argsort(-rho_B, kind="mergesort")[:3].tolist())
     ord_d = np.argsort(deg, kind="mergesort")
-    extras = [
-        int(x) for x in ord_d[np.linspace(0, n_b - 1, max(1, n_trials - len(endpoints)), dtype=np.int32)]
-    ]
-    anc = list(dict.fromkeys(endpoints + extras))[:n_trials]
+    anchors.extend([int(x) for x in ord_d[np.linspace(0, n_b - 1, 4, dtype=np.int32)]])
+    anc = list(dict.fromkeys(anchors))[:n_trials]
 
     indptr, indices, data = W_B.indptr, W_B.indices, W_B.data
     phis = []
