@@ -1,0 +1,959 @@
+{
+  "null_iso_gauss_10k": {
+    "N": 10000,
+    "D": 50,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 1,
+        "noise_frac": 0.0,
+        "time_s": 2.922,
+        "null_pass": true
+      },
+      "leiden_res_0.5": {
+        "k_pred": 1,
+        "noise_frac": 0.0,
+        "time_s": 3.032,
+        "null_pass": true
+      },
+      "leiden_res_1.0": {
+        "k_pred": 36,
+        "noise_frac": 0.0,
+        "time_s": 3.733,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 104,
+        "noise_frac": 0.0,
+        "time_s": 3.94,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 255,
+        "noise_frac": 0.0,
+        "time_s": 4.504,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 546,
+        "noise_frac": 0.0,
+        "time_s": 211.903,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 33,
+        "noise_frac": 0.0,
+        "time_s": 1.8,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 0,
+        "noise_frac": 1.0,
+        "time_s": 3.916,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 16,
+        "noise_frac": 0.0,
+        "time_s": 17.542,
+        "null_pass": false
+      }
+    }
+  },
+  "null_aniso_gauss_10k": {
+    "N": 10000,
+    "D": 50,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 2,
+        "noise_frac": 0.0,
+        "time_s": 1.925,
+        "null_pass": false
+      },
+      "leiden_res_0.5": {
+        "k_pred": 3,
+        "noise_frac": 0.0,
+        "time_s": 2.106,
+        "null_pass": false
+      },
+      "leiden_res_1.0": {
+        "k_pred": 10,
+        "noise_frac": 0.0,
+        "time_s": 2.415,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 28,
+        "noise_frac": 0.0,
+        "time_s": 2.314,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 88,
+        "noise_frac": 0.0,
+        "time_s": 2.36,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 317,
+        "noise_frac": 0.0,
+        "time_s": 2.58,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 8,
+        "noise_frac": 0.0,
+        "time_s": 1.086,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 0,
+        "noise_frac": 1.0,
+        "time_s": 3.448,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 9,
+        "noise_frac": 0.0,
+        "time_s": 11.209,
+        "null_pass": false
+      }
+    }
+  },
+  "null_student_t_10k": {
+    "N": 10000,
+    "D": 50,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 2,
+        "noise_frac": 0.0,
+        "time_s": 2.153,
+        "null_pass": false
+      },
+      "leiden_res_0.5": {
+        "k_pred": 4,
+        "noise_frac": 0.0,
+        "time_s": 2.331,
+        "null_pass": false
+      },
+      "leiden_res_1.0": {
+        "k_pred": 9,
+        "noise_frac": 0.0,
+        "time_s": 2.462,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 20,
+        "noise_frac": 0.0,
+        "time_s": 2.533,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 77,
+        "noise_frac": 0.0,
+        "time_s": 2.557,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 247,
+        "noise_frac": 0.0,
+        "time_s": 2.547,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 9,
+        "noise_frac": 0.0,
+        "time_s": 1.057,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 0,
+        "noise_frac": 1.0,
+        "time_s": 3.212,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 7,
+        "noise_frac": 0.0,
+        "time_s": 10.116,
+        "null_pass": false
+      }
+    }
+  },
+  "null_swiss_roll_3d_15k": {
+    "N": 15000,
+    "D": 3,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 16,
+        "noise_frac": 0.0,
+        "time_s": 1.742,
+        "null_pass": false
+      },
+      "leiden_res_0.5": {
+        "k_pred": 35,
+        "noise_frac": 0.0,
+        "time_s": 1.726,
+        "null_pass": false
+      },
+      "leiden_res_1.0": {
+        "k_pred": 53,
+        "noise_frac": 0.0,
+        "time_s": 1.722,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 82,
+        "noise_frac": 0.0,
+        "time_s": 1.731,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 145,
+        "noise_frac": 0.0,
+        "time_s": 1.719,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 397,
+        "noise_frac": 0.0,
+        "time_s": 1.75,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 52,
+        "noise_frac": 0.0,
+        "time_s": 0.966,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 2,
+        "noise_frac": 0.0816,
+        "time_s": 0.296,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 37,
+        "noise_frac": 0.0,
+        "time_s": 8.533,
+        "null_pass": false
+      }
+    }
+  },
+  "null_smooth_traj_10k": {
+    "N": 10000,
+    "D": 50,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 4,
+        "noise_frac": 0.0,
+        "time_s": 1.673,
+        "null_pass": false
+      },
+      "leiden_res_0.5": {
+        "k_pred": 7,
+        "noise_frac": 0.0,
+        "time_s": 1.71,
+        "null_pass": false
+      },
+      "leiden_res_1.0": {
+        "k_pred": 10,
+        "noise_frac": 0.0,
+        "time_s": 1.786,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 13,
+        "noise_frac": 0.0,
+        "time_s": 1.811,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 21,
+        "noise_frac": 0.0,
+        "time_s": 2.081,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 237,
+        "noise_frac": 0.0,
+        "time_s": 2.17,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 10,
+        "noise_frac": 0.0,
+        "time_s": 0.833,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 3,
+        "noise_frac": 0.9682,
+        "time_s": 2.893,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 10,
+        "noise_frac": 0.0,
+        "time_s": 8.931,
+        "null_pass": false
+      }
+    }
+  },
+  "null_uniform_sheet_10k": {
+    "N": 10000,
+    "D": 50,
+    "true_K": 1,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 4,
+        "noise_frac": 0.0,
+        "time_s": 1.726,
+        "null_pass": false
+      },
+      "leiden_res_0.5": {
+        "k_pred": 9,
+        "noise_frac": 0.0,
+        "time_s": 1.713,
+        "null_pass": false
+      },
+      "leiden_res_1.0": {
+        "k_pred": 12,
+        "noise_frac": 0.0,
+        "time_s": 1.736,
+        "null_pass": false
+      },
+      "leiden_res_2.0": {
+        "k_pred": 16,
+        "noise_frac": 0.0,
+        "time_s": 1.845,
+        "null_pass": false
+      },
+      "leiden_res_5.0": {
+        "k_pred": 35,
+        "noise_frac": 0.0,
+        "time_s": 1.999,
+        "null_pass": false
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 134,
+        "noise_frac": 0.0,
+        "time_s": 2.011,
+        "null_pass": false
+      },
+      "louvain": {
+        "k_pred": 10,
+        "noise_frac": 0.0,
+        "time_s": 0.871,
+        "null_pass": false
+      },
+      "hdbscan_15": {
+        "k_pred": 4,
+        "noise_frac": 0.9711,
+        "time_s": 2.009,
+        "null_pass": false
+      },
+      "phenograph": {
+        "k_pred": 12,
+        "noise_frac": 0.0,
+        "time_s": 7.755,
+        "null_pass": false
+      }
+    }
+  },
+  "rare_extreme_50k": {
+    "N": 50305,
+    "D": 50,
+    "true_K": 6,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 6,
+        "noise_frac": 0.0,
+        "time_s": 9.482,
+        "ari": 0.99,
+        "nmi": 0.9794,
+        "rare_f1": 0.986,
+        "giant_dom_frac": 1.0,
+        "giant_splits": 1
+      },
+      "leiden_res_0.5": {
+        "k_pred": 8,
+        "noise_frac": 0.0,
+        "time_s": 10.054,
+        "ari": 0.0127,
+        "nmi": 0.0779,
+        "rare_f1": 0.9832,
+        "giant_dom_frac": 0.4408,
+        "giant_splits": 3
+      },
+      "leiden_res_1.0": {
+        "k_pred": 11,
+        "noise_frac": 0.0,
+        "time_s": 11.855,
+        "ari": 0.006,
+        "nmi": 0.0513,
+        "rare_f1": 0.939,
+        "giant_dom_frac": 0.2403,
+        "giant_splits": 5
+      },
+      "leiden_res_2.0": {
+        "k_pred": 32,
+        "noise_frac": 0.0,
+        "time_s": 16.496,
+        "ari": 0.0015,
+        "nmi": 0.0279,
+        "rare_f1": 0.8983,
+        "giant_dom_frac": 0.1038,
+        "giant_splits": 22
+      },
+      "leiden_res_5.0": {
+        "k_pred": 204,
+        "noise_frac": 0.0,
+        "time_s": 16.374,
+        "ari": 0.0002,
+        "nmi": 0.0167,
+        "rare_f1": 0.7611,
+        "giant_dom_frac": 0.029,
+        "giant_splits": 15
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 2633,
+        "noise_frac": 0.0,
+        "time_s": 20.783,
+        "ari": 0.0,
+        "nmi": 0.0115,
+        "rare_f1": 0.9817,
+        "giant_dom_frac": 0.001,
+        "giant_splits": 0
+      },
+      "louvain": {
+        "k_pred": 13,
+        "noise_frac": 0.0,
+        "time_s": 3.19,
+        "ari": 0.0035,
+        "nmi": 0.0415,
+        "rare_f1": 0.9675,
+        "giant_dom_frac": 0.1656,
+        "giant_splits": 8
+      },
+      "hdbscan_15": {
+        "k_pred": 2,
+        "noise_frac": 0.7117,
+        "time_s": 17.997,
+        "ari": -0.0011,
+        "nmi": 0.0192,
+        "rare_f1": 0.1125,
+        "giant_dom_frac": 0.7109,
+        "giant_splits": 2
+      }
+    }
+  },
+  "multiscale_imbalanced_40k": {
+    "N": 40320,
+    "D": 50,
+    "true_K": 26,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 6.222,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "leiden_res_0.5": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 6.145,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "leiden_res_1.0": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 6.215,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "leiden_res_2.0": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 6.274,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "leiden_res_5.0": {
+        "k_pred": 36,
+        "noise_frac": 0.0,
+        "time_s": 7.937,
+        "ari": 0.7998,
+        "nmi": 0.9253,
+        "rare_f1": 1.0
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 1774,
+        "noise_frac": 0.0,
+        "time_s": 12.282,
+        "ari": 0.016,
+        "nmi": 0.5257,
+        "rare_f1": 0.9902
+      },
+      "louvain": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 2.153,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "hdbscan_15": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 2.722,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      },
+      "phenograph": {
+        "k_pred": 26,
+        "noise_frac": 0.0,
+        "time_s": 14.434,
+        "ari": 1.0,
+        "nmi": 1.0,
+        "rare_f1": 1.0
+      }
+    }
+  },
+  "hierarchical_tree_30k": {
+    "N": 30000,
+    "D": 50,
+    "true_K": 60,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 3.596,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "leiden_res_0.5": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 3.558,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "leiden_res_1.0": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 3.464,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "leiden_res_2.0": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 3.571,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "leiden_res_5.0": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 3.589,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 397,
+        "noise_frac": 0.0,
+        "time_s": 4.716,
+        "ari": 0.3524,
+        "nmi": 0.8324
+      },
+      "louvain": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 1.298,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "hdbscan_15": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 1.998,
+        "ari": 1.0,
+        "nmi": 1.0
+      },
+      "phenograph": {
+        "k_pred": 60,
+        "noise_frac": 0.0,
+        "time_s": 11.911,
+        "ari": 1.0,
+        "nmi": 1.0
+      }
+    }
+  },
+  "hydra_22k": {
+    "N": 22707,
+    "D": 50,
+    "true_K": 38,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 16,
+        "noise_frac": 0.0,
+        "time_s": 3.053,
+        "ari": 0.5782,
+        "nmi": 0.7825,
+        "rare_f1": 0.2763
+      },
+      "leiden_res_0.5": {
+        "k_pred": 28,
+        "noise_frac": 0.0,
+        "time_s": 3.044,
+        "ari": 0.617,
+        "nmi": 0.8225,
+        "rare_f1": 0.5368
+      },
+      "leiden_res_1.0": {
+        "k_pred": 37,
+        "noise_frac": 0.0,
+        "time_s": 3.012,
+        "ari": 0.6106,
+        "nmi": 0.8229,
+        "rare_f1": 0.5626
+      },
+      "leiden_res_2.0": {
+        "k_pred": 52,
+        "noise_frac": 0.0,
+        "time_s": 3.081,
+        "ari": 0.5095,
+        "nmi": 0.8013,
+        "rare_f1": 0.7092
+      },
+      "leiden_res_5.0": {
+        "k_pred": 78,
+        "noise_frac": 0.0,
+        "time_s": 3.063,
+        "ari": 0.3672,
+        "nmi": 0.7714,
+        "rare_f1": 0.787
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 368,
+        "noise_frac": 0.0,
+        "time_s": 3.144,
+        "ari": 0.0905,
+        "nmi": 0.6545,
+        "rare_f1": 0.6568
+      },
+      "louvain": {
+        "k_pred": 38,
+        "noise_frac": 0.0,
+        "time_s": 1.312,
+        "ari": 0.6208,
+        "nmi": 0.8246,
+        "rare_f1": 0.591
+      },
+      "hdbscan_15": {
+        "k_pred": 31,
+        "noise_frac": 0.5219,
+        "time_s": 2.083,
+        "ari": 0.1335,
+        "nmi": 0.5048,
+        "rare_f1": 0.3998
+      },
+      "phenograph": {
+        "k_pred": 42,
+        "noise_frac": 0.0,
+        "time_s": 13.724,
+        "ari": 0.6111,
+        "nmi": 0.8291,
+        "rare_f1": 0.7344
+      }
+    }
+  },
+  "immune_33k": {
+    "N": 33506,
+    "D": 50,
+    "true_K": 16,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 20,
+        "noise_frac": 0.0,
+        "time_s": 4.686,
+        "ari": 0.3855,
+        "nmi": 0.6157,
+        "rare_f1": 0.5611
+      },
+      "leiden_res_0.5": {
+        "k_pred": 31,
+        "noise_frac": 0.0,
+        "time_s": 4.443,
+        "ari": 0.3606,
+        "nmi": 0.6496,
+        "rare_f1": 0.5427
+      },
+      "leiden_res_1.0": {
+        "k_pred": 39,
+        "noise_frac": 0.0,
+        "time_s": 5.013,
+        "ari": 0.2819,
+        "nmi": 0.6393,
+        "rare_f1": 0.7229
+      },
+      "leiden_res_2.0": {
+        "k_pred": 47,
+        "noise_frac": 0.0,
+        "time_s": 4.593,
+        "ari": 0.2219,
+        "nmi": 0.622,
+        "rare_f1": 0.729
+      },
+      "leiden_res_5.0": {
+        "k_pred": 73,
+        "noise_frac": 0.0,
+        "time_s": 4.772,
+        "ari": 0.1682,
+        "nmi": 0.6178,
+        "rare_f1": 0.7714
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 631,
+        "noise_frac": 0.0,
+        "time_s": 5.66,
+        "ari": 0.0202,
+        "nmi": 0.4733,
+        "rare_f1": 0.5519
+      },
+      "louvain": {
+        "k_pred": 39,
+        "noise_frac": 0.0,
+        "time_s": 1.919,
+        "ari": 0.2981,
+        "nmi": 0.648,
+        "rare_f1": 0.7335
+      },
+      "hdbscan_15": {
+        "k_pred": 25,
+        "noise_frac": 0.3624,
+        "time_s": 4.524,
+        "ari": 0.2689,
+        "nmi": 0.4979,
+        "rare_f1": 0.4803
+      },
+      "phenograph": {
+        "k_pred": 44,
+        "noise_frac": 0.0,
+        "time_s": 18.511,
+        "ari": 0.3181,
+        "nmi": 0.6546,
+        "rare_f1": 0.748
+      }
+    }
+  },
+  "heart_60k": {
+    "N": 60668,
+    "D": 50,
+    "true_K": 66,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 20,
+        "noise_frac": 0.0,
+        "time_s": 8.244,
+        "ari": 0.252,
+        "nmi": 0.5867,
+        "rare_f1": 0.1633
+      },
+      "leiden_res_0.5": {
+        "k_pred": 33,
+        "noise_frac": 0.0,
+        "time_s": 8.327,
+        "ari": 0.0832,
+        "nmi": 0.5574,
+        "rare_f1": 0.2221
+      },
+      "leiden_res_1.0": {
+        "k_pred": 43,
+        "noise_frac": 0.0,
+        "time_s": 8.307,
+        "ari": 0.0809,
+        "nmi": 0.5627,
+        "rare_f1": 0.2423
+      },
+      "leiden_res_2.0": {
+        "k_pred": 56,
+        "noise_frac": 0.0,
+        "time_s": 8.781,
+        "ari": 0.0529,
+        "nmi": 0.5496,
+        "rare_f1": 0.2687
+      },
+      "leiden_res_5.0": {
+        "k_pred": 94,
+        "noise_frac": 0.0,
+        "time_s": 8.385,
+        "ari": 0.0385,
+        "nmi": 0.5347,
+        "rare_f1": 0.3391
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 1035,
+        "noise_frac": 0.0,
+        "time_s": 9.377,
+        "ari": 0.0046,
+        "nmi": 0.4374,
+        "rare_f1": 0.3399
+      },
+      "louvain": {
+        "k_pred": 43,
+        "noise_frac": 0.0,
+        "time_s": 3.99,
+        "ari": 0.0822,
+        "nmi": 0.5638,
+        "rare_f1": 0.2504
+      },
+      "hdbscan_15": {
+        "k_pred": 18,
+        "noise_frac": 0.2813,
+        "time_s": 16.259,
+        "ari": 0.5766,
+        "nmi": 0.4361,
+        "rare_f1": 0.1649
+      }
+    }
+  },
+  "mnist_70k": {
+    "N": 70000,
+    "D": 50,
+    "true_K": 10,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 9,
+        "noise_frac": 0.0,
+        "time_s": 10.33,
+        "ari": 0.8535,
+        "nmi": 0.9033
+      },
+      "leiden_res_0.5": {
+        "k_pred": 11,
+        "noise_frac": 0.0,
+        "time_s": 10.546,
+        "ari": 0.9048,
+        "nmi": 0.9098
+      },
+      "leiden_res_1.0": {
+        "k_pred": 13,
+        "noise_frac": 0.0,
+        "time_s": 10.965,
+        "ari": 0.8502,
+        "nmi": 0.8856
+      },
+      "leiden_res_2.0": {
+        "k_pred": 28,
+        "noise_frac": 0.0,
+        "time_s": 10.315,
+        "ari": 0.5406,
+        "nmi": 0.7694
+      },
+      "leiden_res_5.0": {
+        "k_pred": 69,
+        "noise_frac": 0.0,
+        "time_s": 10.556,
+        "ari": 0.262,
+        "nmi": 0.668
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 1651,
+        "noise_frac": 0.0,
+        "time_s": 11.511,
+        "ari": 0.0117,
+        "nmi": 0.4564
+      },
+      "louvain": {
+        "k_pred": 16,
+        "noise_frac": 0.0,
+        "time_s": 7.092,
+        "ari": 0.7854,
+        "nmi": 0.8538
+      },
+      "hdbscan_15": {
+        "k_pred": 14,
+        "noise_frac": 0.8336,
+        "time_s": 29.518,
+        "ari": 0.0521,
+        "nmi": 0.2994
+      }
+    }
+  },
+  "fmnist_70k": {
+    "N": 70000,
+    "D": 50,
+    "true_K": 10,
+    "methods": {
+      "leiden_res_0.2": {
+        "k_pred": 8,
+        "noise_frac": 0.0,
+        "time_s": 10.68,
+        "ari": 0.4562,
+        "nmi": 0.6511
+      },
+      "leiden_res_0.5": {
+        "k_pred": 14,
+        "noise_frac": 0.0,
+        "time_s": 10.505,
+        "ari": 0.4674,
+        "nmi": 0.6369
+      },
+      "leiden_res_1.0": {
+        "k_pred": 23,
+        "noise_frac": 0.0,
+        "time_s": 10.313,
+        "ari": 0.3866,
+        "nmi": 0.6043
+      },
+      "leiden_res_2.0": {
+        "k_pred": 40,
+        "noise_frac": 0.0,
+        "time_s": 10.326,
+        "ari": 0.2641,
+        "nmi": 0.5619
+      },
+      "leiden_res_5.0": {
+        "k_pred": 91,
+        "noise_frac": 0.0,
+        "time_s": 9.87,
+        "ari": 0.1416,
+        "nmi": 0.5148
+      },
+      "leiden_cpm_0.01": {
+        "k_pred": 1427,
+        "noise_frac": 0.0,
+        "time_s": 10.898,
+        "ari": 0.0108,
+        "nmi": 0.3966
+      },
+      "louvain": {
+        "k_pred": 21,
+        "noise_frac": 0.0,
+        "time_s": 6.395,
+        "ari": 0.4116,
+        "nmi": 0.6152
+      },
+      "hdbscan_15": {
+        "k_pred": 4,
+        "noise_frac": 0.3543,
+        "time_s": 12.256,
+        "ari": 0.0256,
+        "nmi": 0.0697
+      }
+    }
+  }
+}

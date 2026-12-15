@@ -1,0 +1,650 @@
+{
+  "dev_fissure_gpu": {
+    "null_iso_gauss_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.417,
+      "null_pass": true
+    },
+    "null_aniso_gauss_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.293,
+      "null_pass": true
+    },
+    "null_student_t_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.383,
+      "null_pass": true
+    },
+    "null_swiss_roll_3d_15k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.753,
+      "null_pass": true
+    },
+    "null_smooth_traj_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.247,
+      "null_pass": true
+    },
+    "null_uniform_sheet_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.281,
+      "null_pass": true
+    },
+    "rare_extreme_50k": {
+      "k_pred": 5,
+      "noise_frac": 0.0,
+      "time_s": 2.382,
+      "ari": 0.9079,
+      "nmi": 0.8855,
+      "rare_f1": 0.7764,
+      "giant_dom": 1.0,
+      "giant_splits": 1
+    },
+    "multiscale_imbalanced_40k": {
+      "k_pred": 26,
+      "noise_frac": 0.0,
+      "time_s": 1.875,
+      "ari": 1.0,
+      "nmi": 1.0,
+      "rare_f1": 1.0
+    },
+    "hierarchical_tree_30k": {
+      "k_pred": 60,
+      "noise_frac": 0.0,
+      "time_s": 1.568,
+      "ari": 1.0,
+      "nmi": 1.0
+    },
+    "hydra_22k": {
+      "k_pred": 22,
+      "noise_frac": 0.0,
+      "time_s": 1.943,
+      "ari": 0.4243,
+      "nmi": 0.7486,
+      "rare_f1": 0.4244
+    },
+    "immune_33k": {
+      "k_pred": 38,
+      "noise_frac": 0.0,
+      "time_s": 2.609,
+      "ari": 0.3114,
+      "nmi": 0.6292,
+      "rare_f1": 0.4332
+    },
+    "heart_60k": {
+      "k_pred": 32,
+      "noise_frac": 0.0,
+      "time_s": 4.527,
+      "ari": 0.0838,
+      "nmi": 0.5493,
+      "rare_f1": 0.1892
+    },
+    "mnist_70k": {
+      "k_pred": 9,
+      "noise_frac": 0.0,
+      "time_s": 4.346,
+      "ari": 0.8459,
+      "nmi": 0.9006
+    },
+    "fmnist_70k": {
+      "k_pred": 8,
+      "noise_frac": 0.0,
+      "time_s": 4.169,
+      "ari": 0.4334,
+      "nmi": 0.652
+    }
+  },
+  "dev_fissure_cpu": {
+    "null_iso_gauss_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 1.639,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "null_aniso_gauss_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 1.099,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "null_student_t_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 1.252,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "null_swiss_roll_3d_15k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.815,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "null_smooth_traj_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 1.313,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "null_uniform_sheet_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 1.143,
+      "null_pass": true,
+      "gpu_cpu_ari": 1.0
+    },
+    "rare_extreme_50k": {
+      "k_pred": 5,
+      "noise_frac": 0.0,
+      "time_s": 13.27,
+      "ari": 0.8434,
+      "nmi": 0.8005,
+      "rare_f1": 0.6681,
+      "giant_dom": 1.0,
+      "giant_splits": 1,
+      "gpu_cpu_ari": 0.9302
+    },
+    "multiscale_imbalanced_40k": {
+      "k_pred": 26,
+      "noise_frac": 0.0,
+      "time_s": 9.306,
+      "ari": 1.0,
+      "nmi": 1.0,
+      "rare_f1": 1.0,
+      "gpu_cpu_ari": 1.0
+    },
+    "hierarchical_tree_30k": {
+      "k_pred": 60,
+      "noise_frac": 0.0,
+      "time_s": 8.547,
+      "ari": 1.0,
+      "nmi": 1.0,
+      "gpu_cpu_ari": 1.0
+    },
+    "hydra_22k": {
+      "k_pred": 22,
+      "noise_frac": 0.0,
+      "time_s": 6.57,
+      "ari": 0.4243,
+      "nmi": 0.7486,
+      "rare_f1": 0.4244,
+      "gpu_cpu_ari": 1.0
+    },
+    "immune_33k": {
+      "k_pred": 38,
+      "noise_frac": 0.0,
+      "time_s": 12.434,
+      "ari": 0.3114,
+      "nmi": 0.6292,
+      "rare_f1": 0.4332,
+      "gpu_cpu_ari": 1.0
+    },
+    "heart_60k": {
+      "k_pred": 32,
+      "noise_frac": 0.0,
+      "time_s": 19.956,
+      "ari": 0.0838,
+      "nmi": 0.5489,
+      "rare_f1": 0.1891,
+      "gpu_cpu_ari": 0.9942
+    },
+    "mnist_70k": {
+      "k_pred": 9,
+      "noise_frac": 0.0,
+      "time_s": 27.696,
+      "ari": 0.8366,
+      "nmi": 0.8894,
+      "gpu_cpu_ari": 0.9807
+    },
+    "fmnist_70k": {
+      "k_pred": 9,
+      "noise_frac": 0.0,
+      "time_s": 24.992,
+      "ari": 0.4141,
+      "nmi": 0.6433,
+      "gpu_cpu_ari": 0.9673
+    }
+  },
+  "hierarchy_consistency": {
+    "multiscale_imbalanced_40k": {
+      "leaf_K": 26,
+      "leaf_ari": 1.0,
+      "mid_K": 10,
+      "mid_ari": 1.0,
+      "mid_nmi": 1.0,
+      "super_K": 3,
+      "super_ari": 1.0,
+      "super_nmi": 1.0
+    },
+    "hierarchical_tree_30k": {
+      "leaf_K": 60,
+      "leaf_ari": 1.0,
+      "mid_K": 12,
+      "mid_ari": 1.0,
+      "mid_nmi": 1.0,
+      "super_K": 3,
+      "super_ari": 1.0,
+      "super_nmi": 1.0
+    }
+  },
+  "online_predict_and_ood": {
+    "hydra_22k": {
+      "row_perm_ari": 1.0,
+      "ref_mutated": false,
+      "self_predict_agreement": 0.9998,
+      "n_train": 17392,
+      "n_query_in_dist": 4348,
+      "n_query_ood": 967,
+      "train_ari": 0.4978,
+      "test_in_dist_ari": 0.4804,
+      "test_in_dist_nmi": 0.7821,
+      "ood_novelty_auroc": 0.9015,
+      "predict_time_s": 0.0078,
+      "predict_cells_per_s": 559853
+    },
+    "mnist_70k": {
+      "row_perm_ari": 1.0,
+      "ref_mutated": false,
+      "self_predict_agreement": 0.9997,
+      "n_train": 44841,
+      "n_query_in_dist": 11211,
+      "n_query_ood": 13948,
+      "train_ari": 0.9516,
+      "test_in_dist_ari": 0.9587,
+      "test_in_dist_nmi": 0.9453,
+      "ood_novelty_auroc": 0.8783,
+      "predict_time_s": 0.0278,
+      "predict_cells_per_s": 403794
+    }
+  },
+  "blind_holdout": {
+    "pbmc3k": {
+      "N": 2638,
+      "D": 50,
+      "true_K": 8,
+      "methods": {
+        "fissure_gpu": {
+          "k_pred": 3,
+          "noise_frac": 0.0,
+          "time_s": 0.13,
+          "ari": 0.5822,
+          "nmi": 0.7158,
+          "rare_f1": 0.0429
+        },
+        "fissure_cpu": {
+          "k_pred": 3,
+          "noise_frac": 0.0,
+          "time_s": 0.202,
+          "ari": 0.5822,
+          "nmi": 0.7158,
+          "rare_f1": 0.0429
+        },
+        "leiden_res_0.2": {
+          "k_pred": 5,
+          "noise_frac": 0.0,
+          "time_s": 0.305,
+          "ari": 0.7021,
+          "nmi": 0.8059,
+          "rare_f1": 0.9286
+        },
+        "leiden_res_0.5": {
+          "k_pred": 5,
+          "noise_frac": 0.0,
+          "time_s": 0.323,
+          "ari": 0.865,
+          "nmi": 0.8544,
+          "rare_f1": 0.042
+        },
+        "leiden_res_1.0": {
+          "k_pred": 8,
+          "noise_frac": 0.0,
+          "time_s": 0.361,
+          "ari": 0.9283,
+          "nmi": 0.901,
+          "rare_f1": 0.9286
+        },
+        "leiden_res_2.0": {
+          "k_pred": 19,
+          "noise_frac": 0.0,
+          "time_s": 0.41,
+          "ari": 0.3761,
+          "nmi": 0.6797,
+          "rare_f1": 0.9333
+        },
+        "leiden_res_5.0": {
+          "k_pred": 66,
+          "noise_frac": 0.0,
+          "time_s": 0.467,
+          "ari": 0.1413,
+          "nmi": 0.5367,
+          "rare_f1": 0.875
+        },
+        "louvain": {
+          "k_pred": 7,
+          "noise_frac": 0.0,
+          "time_s": 0.127,
+          "ari": 0.9137,
+          "nmi": 0.8966,
+          "rare_f1": 0.9286
+        },
+        "hdbscan_15": {
+          "k_pred": 0,
+          "noise_frac": 1.0,
+          "time_s": 0.288,
+          "ari": 0.0,
+          "nmi": 0.0,
+          "rare_f1": 0.0
+        },
+        "phenograph": {
+          "k_pred": 8,
+          "noise_frac": 0.0,
+          "time_s": 3.323,
+          "ari": 0.9368,
+          "nmi": 0.9163,
+          "rare_f1": 0.9677
+        }
+      }
+    },
+    "paul15": {
+      "N": 2730,
+      "D": 50,
+      "true_K": 19,
+      "methods": {
+        "fissure_gpu": {
+          "k_pred": 2,
+          "noise_frac": 0.0,
+          "time_s": 0.206,
+          "ari": 0.1451,
+          "nmi": 0.3691,
+          "rare_f1": 0.0192
+        },
+        "fissure_cpu": {
+          "k_pred": 2,
+          "noise_frac": 0.0,
+          "time_s": 0.271,
+          "ari": 0.1451,
+          "nmi": 0.3691,
+          "rare_f1": 0.0192
+        },
+        "leiden_res_0.2": {
+          "k_pred": 3,
+          "noise_frac": 0.0,
+          "time_s": 0.364,
+          "ari": 0.1692,
+          "nmi": 0.4157,
+          "rare_f1": 0.019
+        },
+        "leiden_res_0.5": {
+          "k_pred": 5,
+          "noise_frac": 0.0,
+          "time_s": 0.38,
+          "ari": 0.3002,
+          "nmi": 0.5395,
+          "rare_f1": 0.0271
+        },
+        "leiden_res_1.0": {
+          "k_pred": 10,
+          "noise_frac": 0.0,
+          "time_s": 0.388,
+          "ari": 0.3645,
+          "nmi": 0.5773,
+          "rare_f1": 0.0599
+        },
+        "leiden_res_2.0": {
+          "k_pred": 16,
+          "noise_frac": 0.0,
+          "time_s": 0.392,
+          "ari": 0.3254,
+          "nmi": 0.5562,
+          "rare_f1": 0.1996
+        },
+        "leiden_res_5.0": {
+          "k_pred": 45,
+          "noise_frac": 0.0,
+          "time_s": 0.416,
+          "ari": 0.195,
+          "nmi": 0.5219,
+          "rare_f1": 0.3492
+        },
+        "louvain": {
+          "k_pred": 9,
+          "noise_frac": 0.0,
+          "time_s": 0.156,
+          "ari": 0.3349,
+          "nmi": 0.5607,
+          "rare_f1": 0.0485
+        },
+        "hdbscan_15": {
+          "k_pred": 2,
+          "noise_frac": 0.2399,
+          "time_s": 0.234,
+          "ari": 0.2382,
+          "nmi": 0.459,
+          "rare_f1": 0.0019
+        },
+        "phenograph": {
+          "k_pred": 9,
+          "noise_frac": 0.0,
+          "time_s": 4.333,
+          "ari": 0.3402,
+          "nmi": 0.5683,
+          "rare_f1": 0.0608
+        }
+      }
+    },
+    "human_pancreas": {
+      "N": 16382,
+      "D": 50,
+      "true_K": 14,
+      "methods": {
+        "fissure_gpu": {
+          "k_pred": 27,
+          "noise_frac": 0.0,
+          "time_s": 1.346,
+          "ari": 0.3616,
+          "nmi": 0.6693,
+          "rare_f1": 0.2379
+        },
+        "fissure_cpu": {
+          "k_pred": 27,
+          "noise_frac": 0.0,
+          "time_s": 4.123,
+          "ari": 0.3616,
+          "nmi": 0.6693,
+          "rare_f1": 0.2379
+        },
+        "leiden_res_0.2": {
+          "k_pred": 20,
+          "noise_frac": 0.0,
+          "time_s": 3.194,
+          "ari": 0.4113,
+          "nmi": 0.6615,
+          "rare_f1": 0.2896
+        },
+        "leiden_res_0.5": {
+          "k_pred": 27,
+          "noise_frac": 0.0,
+          "time_s": 3.178,
+          "ari": 0.3708,
+          "nmi": 0.6796,
+          "rare_f1": 0.291
+        },
+        "leiden_res_1.0": {
+          "k_pred": 31,
+          "noise_frac": 0.0,
+          "time_s": 3.165,
+          "ari": 0.2957,
+          "nmi": 0.6646,
+          "rare_f1": 0.291
+        },
+        "leiden_res_2.0": {
+          "k_pred": 42,
+          "noise_frac": 0.0,
+          "time_s": 3.199,
+          "ari": 0.248,
+          "nmi": 0.6472,
+          "rare_f1": 0.3032
+        },
+        "leiden_res_5.0": {
+          "k_pred": 64,
+          "noise_frac": 0.0,
+          "time_s": 3.242,
+          "ari": 0.1582,
+          "nmi": 0.5952,
+          "rare_f1": 0.432
+        },
+        "louvain": {
+          "k_pred": 31,
+          "noise_frac": 0.0,
+          "time_s": 1.924,
+          "ari": 0.316,
+          "nmi": 0.6733,
+          "rare_f1": 0.2892
+        },
+        "hdbscan_15": {
+          "k_pred": 25,
+          "noise_frac": 0.434,
+          "time_s": 6.354,
+          "ari": 0.1113,
+          "nmi": 0.48,
+          "rare_f1": 0.3543
+        },
+        "phenograph": {
+          "k_pred": 34,
+          "noise_frac": 0.0,
+          "time_s": 9.372,
+          "ari": 0.3135,
+          "nmi": 0.6733,
+          "rare_f1": 0.2985
+        }
+      }
+    },
+    "human_lung": {
+      "N": 32472,
+      "D": 50,
+      "true_K": 17,
+      "methods": {
+        "fissure_gpu": {
+          "k_pred": 37,
+          "noise_frac": 0.0,
+          "time_s": 2.792,
+          "ari": 0.4007,
+          "nmi": 0.7036,
+          "rare_f1": 0.0691
+        },
+        "fissure_cpu": {
+          "k_pred": 37,
+          "noise_frac": 0.0,
+          "time_s": 11.683,
+          "ari": 0.4007,
+          "nmi": 0.7036,
+          "rare_f1": 0.0691
+        },
+        "leiden_res_0.2": {
+          "k_pred": 19,
+          "noise_frac": 0.0,
+          "time_s": 4.624,
+          "ari": 0.4836,
+          "nmi": 0.7176,
+          "rare_f1": 0.0435
+        },
+        "leiden_res_0.5": {
+          "k_pred": 29,
+          "noise_frac": 0.0,
+          "time_s": 4.574,
+          "ari": 0.4213,
+          "nmi": 0.7167,
+          "rare_f1": 0.0708
+        },
+        "leiden_res_1.0": {
+          "k_pred": 41,
+          "noise_frac": 0.0,
+          "time_s": 4.478,
+          "ari": 0.4273,
+          "nmi": 0.7336,
+          "rare_f1": 0.1841
+        },
+        "leiden_res_2.0": {
+          "k_pred": 53,
+          "noise_frac": 0.0,
+          "time_s": 4.045,
+          "ari": 0.3425,
+          "nmi": 0.7003,
+          "rare_f1": 0.0857
+        },
+        "leiden_res_5.0": {
+          "k_pred": 87,
+          "noise_frac": 0.0,
+          "time_s": 4.273,
+          "ari": 0.2244,
+          "nmi": 0.6657,
+          "rare_f1": 0.7957
+        },
+        "louvain": {
+          "k_pred": 40,
+          "noise_frac": 0.0,
+          "time_s": 1.548,
+          "ari": 0.416,
+          "nmi": 0.7242,
+          "rare_f1": 0.1859
+        },
+        "hdbscan_15": {
+          "k_pred": 30,
+          "noise_frac": 0.3955,
+          "time_s": 8.559,
+          "ari": 0.2135,
+          "nmi": 0.5488,
+          "rare_f1": 0.1696
+        },
+        "phenograph": {
+          "k_pred": 52,
+          "noise_frac": 0.0,
+          "time_s": 18.146,
+          "ari": 0.3869,
+          "nmi": 0.7082,
+          "rare_f1": 0.8043
+        }
+      }
+    }
+  },
+  "megascale_gpu": {
+    "null_1M_32d": {
+      "N": 1000000,
+      "D": 32,
+      "k_pred": 1,
+      "null_pass": true,
+      "time_s": 8.92,
+      "peak_vram_gb": 4.45
+    },
+    "atlas_1M_20cls_rare": {
+      "N": 1000000,
+      "D": 32,
+      "true_K": 20,
+      "k_pred": 20,
+      "ari": 1.0,
+      "rare_0.05pct_f1": 1.0,
+      "time_s": 8.82,
+      "peak_vram_gb": 4.45
+    },
+    "atlas_10M_20cls_rare": {
+      "N": 10000000,
+      "D": 32,
+      "true_K": 20,
+      "k_pred": 20,
+      "ari": 1.0,
+      "rare_0.05pct_f1": 1.0,
+      "time_s": 47.03,
+      "peak_vram_gb": 5.67
+    }
+  }
+}

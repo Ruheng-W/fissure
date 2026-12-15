@@ -1,0 +1,482 @@
+#!/usr/bin/env python
+"""Publication comparison plates for FISSURE.
+
+Usage:
+    python make_figures.py --data <dir with the *.npz embeddings> [--out ../figures]
+
+Every number drawn is read from final_scorecard.json and baselines_dev.json
+(looked up next to this script, else in --data). Every scatter panel draws
+every point of its dataset; nothing is subsampled.
+"""
+import argparse
+import json
+import os
+
+import numpy as np
+import matplotlib as mpl
+
+mpl.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
+from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
+
+NAVY, GOLD, GOLD_INK = "#2E3B8E", "#E6A020", "#A86A00"
+GREY, LIGHT, INK, CRIMSON = "#8C8C8C", "#D9D9D9", "#222222", "#C0392B"
+BAND = "#F3F4F6"
+RARE = ["#C0392B", "#2A9D8F", "#7B5EA7", "#D9772B", "#5B8C3A"]
+HALO = [pe.withStroke(linewidth=2.0, foreground="white")]
+
+mpl.rcParams.update({
+    "font.family": "sans-serif", "font.sans-serif": ["Helvetica", "Arial", "DejaVu Sans"],
+    "font.size": 7, "axes.labelsize": 7.4, "xtick.labelsize": 6.6, "ytick.labelsize": 6.6,
+    "axes.linewidth": 0.75, "axes.edgecolor": "#2A2A2A", "axes.grid": False,
+    "xtick.major.size": 3, "ytick.major.size": 3, "xtick.major.width": 0.75,
+    "ytick.major.width": 0.75, "xtick.direction": "out", "ytick.direction": "out",
+    "legend.frameon": False, "figure.facecolor": "white", "savefig.facecolor": "white",
+    "pdf.fonttype": 42, "ps.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False,
+})
+
+
+# ---------------------------------------------------------------- helpers
+def many_colors(n, seed=3):
+    base = np.vstack([plt.get_cmap(c)(np.arange(20))[:, :3] for c in ("tab20", "tab20b", "tab20c")])
+    rng = np.random.default_rng(seed)
+    return base[rng.permutation(len(base))][np.arange(n) % len(base)]
+
+
+def panel_title(ax, letter, title, dx=-2, up=27):
+    ax.annotate(letter, xy=(0, 1), xycoords="axes fraction", xytext=(dx, up), textcoords="offset points",
+                fontsize=11.5, fontweight="bold", color="#111111", ha="left", va="bottom", annotation_clip=False)
+    ax.annotate(title, xy=(0, 1), xycoords="axes fraction", xytext=(dx + 13, up + 1), textcoords="offset points",
+                fontsize=8.3, color=INK, ha="left", va="bottom", annotation_clip=False)
+
+
+def embed_frame(ax):
+    ax.set_xticks([]); ax.set_yticks([])
+    for s in ax.spines.values():
+        s.set_visible(True); s.set_color("#9AA1AD"); s.set_linewidth(0.6)
+
+
+def scatter_all(ax, xy, colors, s=1.0, alpha=0.8, seed=0):
+    """Draw every point, in shuffled order so no group paints over another."""
+    order = np.random.default_rng(seed).permutation(len(xy))
+    c = colors[order] if isinstance(colors, np.ndarray) and colors.ndim == 2 else colors
+    ax.scatter(xy[order, 0], xy[order, 1], c=c, s=s, alpha=alpha, linewidths=0, rasterized=True)
+    ax.margins(0.03)
+    embed_frame(ax)
+
+
+def head(ax, name, color, sub):
+    kw = dict(xy=(0, 1), xycoords="axes fraction", textcoords="offset points", va="bottom", annotation_clip=False)
+    ax.annotate(name, xytext=(0, 13), fontsize=7.4, fontweight="bold", color=color, **kw)
+    ax.annotate(sub, xytext=(0, 3.5), fontsize=6.6, color=INK, **kw)
+
+
+def f3(x):
+    return f"{x:.3f}"
+
+
+# ---------------------------------------------------------------- plate 1
+NULLS = [("null_iso_gauss_10k", "Round Gaussian"), ("null_aniso_gauss_10k", "Stretched Gaussian"),
+         ("null_student_t_10k", "Heavy-tailed"), ("null_swiss_roll_3d_15k", "Swiss roll"),
+         ("null_smooth_traj_10k", "Smooth trajectory"), ("null_uniform_sheet_10k", "Uniform sheet")]
+
+
+def plate1(D, SC, BL, out):
+    fig = plt.figure(figsize=(7.8, 6.9))
+    top, bot = 0.615, 0.06
+    hT, hB = 0.26, 0.355
+    w = 0.142
+    xs = [0.035, 0.035 + w + 0.012, 0.365, 0.365 + w + 0.012]
+    axA1, axA2, axB1, axB2 = [fig.add_axes([x, top, w, hT]) for x in xs]
+    axC = fig.add_axes([0.795, top + 0.01, 0.162, hT - 0.04])
+    axD = fig.add_axes([0.035, bot, 0.29, hB])
+    axE = fig.add_axes([0.345, bot, 0.29, hB])
+    axF1 = fig.add_axes([0.765, bot + 0.2, 0.225, 0.155])
+    axF2 = fig.add_axes([0.775, bot + 0.005, 0.205, 0.125])
+
+    # A: featureless Gaussian
+    z = D["null_iso_gauss_10k"]
+    kl = BL["null_iso_gauss_10k"]["methods"]["leiden_res_1.0"]["k_pred"]
+    kf = SC["dev_fissure_gpu"]["null_iso_gauss_10k"]["k_pred"]
+    scatter_all(axA1, z["emb"], many_colors(kl)[z["y_leiden"]], s=1.4, alpha=0.85)
+    scatter_all(axA2, z["emb"], NAVY, s=1.4, alpha=0.55)
+    head(axA1, "Leiden", GOLD_INK, f"{kl} clusters reported")
+    head(axA2, "FISSURE", NAVY, f"{kf} cluster")
+    axA1.set_xlabel(f"UMAP, all {len(z['emb']):,} points", fontsize=6.6, color="#555555", loc="left")
+    panel_title(axA1, "A", "One Gaussian blob, no structure", dx=-2)
+
+    # B: Swiss roll
+    z = D["null_swiss_roll_3d_15k"]
+    xy = z["X"][:, [0, 2]]
+    kl = BL["null_swiss_roll_3d_15k"]["methods"]["leiden_res_1.0"]["k_pred"]
+    kf = SC["dev_fissure_gpu"]["null_swiss_roll_3d_15k"]["k_pred"]
+    scatter_all(axB1, xy, many_colors(kl, 5)[z["y_leiden"]], s=1.2, alpha=0.85)
+    scatter_all(axB2, xy, NAVY, s=1.2, alpha=0.55)
+    for a in (axB1, axB2):
+        a.set_aspect("equal", adjustable="datalim")
+    head(axB1, "Leiden", GOLD_INK, f"{kl} clusters reported")
+    head(axB2, "FISSURE", NAVY, f"{kf} cluster")
+    axB1.set_xlabel(f"Side view, all {len(xy):,} points", fontsize=6.6, color="#555555", loc="left")
+    panel_title(axB1, "B", "One continuous rolled sheet", dx=-2)
+
+    # C: calibration matrix
+    cols = [("FISSURE", None), ("Leiden", "leiden_res_1.0"), ("Louvain", "louvain"),
+            ("PhenoGraph", "phenograph"), ("HDBSCAN", "hdbscan_15")]
+    rows = NULLS + [("null_1M_32d", "Gaussian, 1M")]
+    nr, nc = len(rows), len(cols)
+    axC.set_xlim(0, nc); axC.set_ylim(nr, 0)
+    for s in axC.spines.values():
+        s.set_visible(False)
+    axC.tick_params(length=0)
+    axC.set_yticks(np.arange(nr) + 0.5, [r[1] for r in rows])
+    axC.set_xticks(np.arange(nc) + 0.5, [c[0] for c in cols], rotation=38, ha="left", rotation_mode="anchor")
+    axC.xaxis.tick_top()
+    axC.get_xticklabels()[0].set_color(NAVY); axC.get_xticklabels()[0].set_fontweight("bold")
+    for i, (key, _) in enumerate(rows):
+        for j, (_, m) in enumerate(cols):
+            if m is None:
+                r = SC["megascale_gpu"][key] if key == "null_1M_32d" else SC["dev_fissure_gpu"][key]
+            else:
+                r = BL.get(key, {}).get("methods", {}).get(m)
+            if r is None:
+                fc, txt, tc = "#FAFAFA", "\u2013", "#AAAAAA"
+            elif r["k_pred"] == 1 and r.get("noise_frac", 0) == 0:
+                fc, txt, tc = NAVY, "1", "white"
+            elif r.get("noise_frac", 0) >= 0.5:
+                fc, txt, tc = "#E4E4E4", f"{100 * r['noise_frac']:.0f}%", "#444444"
+            else:
+                t = min(1.0, np.log10(r["k_pred"]) / np.log10(60))
+                fc = tuple(np.array([1.0, 0.95, 0.86]) * (1 - t) + np.array([0.90, 0.63, 0.13]) * t)
+                txt, tc = str(r["k_pred"]), "#3A2500"
+            axC.add_patch(Rectangle((j + 0.04, i + 0.06), 0.92, 0.88, fc=fc, ec="none"))
+            axC.text(j + 0.5, i + 0.52, txt, ha="center", va="center", fontsize=5.6 if txt.endswith("%") else 6.6, color=tc)
+    axC.text(-3.2, nr + 0.25, "Number: clusters reported (truth is 1)\nGrey %: points left unassigned\n\u2013 : not run at this size",
+             fontsize=6.3, color="#444444", va="top", linespacing=1.5)
+    axC.annotate("C", xy=(0, 1), xycoords="axes fraction", xytext=(-78, 44), textcoords="offset points",
+                 fontsize=11.5, fontweight="bold", color="#111111", annotation_clip=False)
+    axC.annotate("Seven structureless inputs", xy=(0, 1), xycoords="axes fraction", xytext=(-65, 45),
+                 textcoords="offset points", fontsize=8.3, color=INK, annotation_clip=False)
+
+    # D, E: one giant population plus five rare ones
+    z = D["rare_extreme_50k"]
+    emb, yt = z["emb"], z["y_true"]
+    n = len(emb)
+    L = BL["rare_extreme_50k"]["methods"]["leiden_res_1.0"]
+    F = SC["dev_fissure_gpu"]["rare_extreme_50k"]
+    giant = np.bincount(yt).argmax()
+    rare_ids = [k for k in np.argsort(np.bincount(yt)) if k != giant]
+    scatter_all(axD, emb, many_colors(L["k_pred"], 11)[z["y_leiden"]], s=0.8, alpha=0.75)
+    head(axD, "Leiden", GOLD_INK, f"{L['k_pred']} clusters reported")
+    axD.text(0.97, 0.03, f"largest piece: {100 * L['giant_dom_frac']:.0f}% of\nthe big population\nARI {f3(L['ari'])}",
+             transform=axD.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
+    axD.set_xlabel(f"UMAP, all {n:,} points", fontsize=6.6, color="#555555", loc="left")
+    panel_title(axD, "D", "A single big population is cut apart", dx=-2)
+
+    yf = z["y_fissure"]
+    gf = np.bincount(yf).argmax()
+    m = yf == gf
+    order = np.random.default_rng(0).permutation(np.flatnonzero(m))
+    axE.scatter(emb[order, 0], emb[order, 1], c=LIGHT, s=0.8, alpha=0.7, linewidths=0, rasterized=True)
+    cx, cy = emb[:, 0].mean(), emb[:, 1].mean()
+    used = {}
+    for k in np.unique(yf):
+        if k == gf:
+            continue
+        mk = yf == k
+        tk = np.bincount(yt[mk], minlength=yt.max() + 1).argmax()   # true population it matches
+        col = RARE[rare_ids.index(tk) % len(RARE)] if tk in rare_ids else GREY
+        axE.scatter(emb[mk, 0], emb[mk, 1], c=col, s=7, alpha=0.95, linewidths=0.25, edgecolors="white",
+                    rasterized=True, zorder=3)
+        used[tk] = (emb[mk].mean(0), col)
+    axE.margins(0.03); embed_frame(axE)
+    axE.set_xlim(axD.get_xlim()); axE.set_ylim(axD.get_ylim())
+    xlo, xhi = axE.get_xlim()
+    missed = [tk for tk in rare_ids if tk not in used]
+    for tk in missed:                                # rare groups absorbed into the big cluster: open rings
+        mk = yt == tk
+        axE.scatter(emb[mk, 0], emb[mk, 1], s=9, facecolors="none", edgecolors="#555555", linewidths=0.5,
+                    rasterized=True, zorder=3)
+        used[tk] = (emb[mk].mean(0), "#555555")
+    for tk, (c, col) in used.items():
+        share = 100 * (yt == tk).sum() / n
+        others = [o for t, (o, _) in used.items() if t != tk]
+        near = min(others, key=lambda o: np.hypot(*(o - c)))
+        left = near[0] > c[0]                       # label on the side away from the nearest neighbour
+        if not left and c[0] > xhi - 0.2 * (xhi - xlo):
+            left = True
+        if tk in missed:
+            axE.annotate(f"{share:.2f}%, missed", xy=c, xytext=(0, 7), textcoords="offset points", ha="center",
+                         va="bottom", fontsize=6.4, color=col, path_effects=HALO, zorder=5)
+            continue
+        axE.annotate(f"{share:.2f}%", xy=c, xytext=(-9 if left else 9, 0), textcoords="offset points",
+                     ha="right" if left else "left", va="center", fontsize=6.6, color=col,
+                     fontweight="bold", path_effects=HALO, zorder=5)
+    head(axE, "FISSURE", NAVY, f"{F['k_pred']} clusters reported")
+    axE.text(0.97, 0.03, f"big population: {100 * F['giant_dom']:.0f}%\nin one piece\nARI {f3(F['ari'])}\nrare-group F1 {f3(F['rare_f1'])}",
+             transform=axE.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
+    gx, gy = emb[yt == giant].mean(0)
+    axE.text(gx, gy, f"one population\n({100 * (yt == giant).sum() / n:.1f}% of points)", ha="center", va="center",
+             fontsize=6.4, color="#666666")
+    words = ["none", "one", "two", "three", "four", "five", "six"]
+    nfound = len(rare_ids) - len(missed)
+    axE.set_xlabel("colour: rare groups found (share of points)" + ("; rings: missed" if missed else ""),
+                   fontsize=6.6, color="#555555", loc="left")
+    panel_title(axE, "E", f"Kept whole, {'all ' + words[nfound] if not missed else words[nfound] + ' of ' + words[len(rare_ids)]} rare found", dx=-2)
+
+    # F1: hierarchy
+    H = SC["hierarchy_consistency"]
+    hrows = [("multiscale_imbalanced_40k", "Unequal sizes\n40k points"), ("hierarchical_tree_30k", "Nested tree\n30k points")]
+    levels = [("super", "Coarse"), ("mid", "Middle"), ("leaf", "Fine")]
+    axF1.set_xlim(0, 3); axF1.set_ylim(2, 0)
+    for s in axF1.spines.values():
+        s.set_visible(False)
+    axF1.tick_params(length=0)
+    axF1.set_xticks(np.arange(3) + 0.5, [l[1] for l in levels]); axF1.xaxis.tick_top()
+    axF1.set_yticks(np.arange(2) + 0.5, [r[1] for r in hrows])
+    for i, (key, _) in enumerate(hrows):
+        for j, (lv, _) in enumerate(levels):
+            axF1.add_patch(Rectangle((j + 0.04, i + 0.06), 0.92, 0.88, fc="#E9EBF6", ec="none"))
+            axF1.text(j + 0.5, i + 0.36, f"{H[key][lv + '_K']} groups", ha="center", va="center", fontsize=6.6, color=INK)
+            axF1.text(j + 0.5, i + 0.68, f"ARI {f3(H[key][lv + '_ari'])}", ha="center", va="center",
+                      fontsize=6.6, color=NAVY, fontweight="bold")
+    axF1.annotate("F", xy=(0, 1), xycoords="axes fraction", xytext=(-58, 29), textcoords="offset points",
+                  fontsize=11.5, fontweight="bold", color="#111111", annotation_clip=False)
+    axF1.annotate("Three nested levels, all exact", xy=(0, 1), xycoords="axes fraction", xytext=(-45, 30),
+                  textcoords="offset points", fontsize=8.3, color=INK, annotation_clip=False)
+
+    # F2: scaling
+    M = SC["megascale_gpu"]
+    a, b = M["atlas_1M_20cls_rare"], M["atlas_10M_20cls_rare"]
+    axF2.plot([a["N"], b["N"]], [a["time_s"], b["time_s"]], "-o", color=NAVY, lw=1.6, ms=4.5)
+    axF2.plot([a["N"], b["N"]], [a["time_s"], a["time_s"] * b["N"] / a["N"]], "--", color=GREY, lw=0.8)
+    axF2.text(1.25e7, 82, "linear", fontsize=6.3, color=GREY, ha="left", va="center")
+    axF2.set_xscale("log"); axF2.set_yscale("log")
+    axF2.set_xlim(5e5, 2.4e7); axF2.set_ylim(2.5, 130)
+    axF2.set_xticks([1e6, 1e7], ["1M", "10M"]); axF2.set_yticks([10, 100], ["10", "100"])
+    axF2.minorticks_off()
+    axF2.set_xlabel("Points (20 groups, rarest 0.05%)"); axF2.set_ylabel("GPU seconds\n(log scale)")
+    axF2.annotate(f"{a['time_s']:.1f} s\n{a['peak_vram_gb']:.1f} GB", xy=(a["N"], a["time_s"]), xytext=(0, 6),
+                  textcoords="offset points", fontsize=6.5, color=NAVY, va="bottom", ha="center")
+    axF2.annotate(f"{b['time_s']:.1f} s\n{b['peak_vram_gb']:.1f} GB", xy=(b["N"], b["time_s"]), xytext=(-2, -7),
+                  textcoords="offset points", fontsize=6.5, color=NAVY, va="top", ha="center")
+    axF2.text(-0.12, 1.1, f"ARI {f3(a['ari'])}, rare F1 {f3(a['rare_0.05pct_f1'])} at both sizes",
+              transform=axF2.transAxes, fontsize=6.5, color=INK)
+
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(out, f"fig1_null_and_resolution_limit.{ext}"), dpi=300)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- plate 2
+REAL = [("mnist_70k", "Handwritten digits, 70k", False), ("fmnist_70k", "Clothing images, 70k", False),
+        ("immune_33k", "Immune cells, 33k", False), ("heart_60k", "Heart cells, 60k", False),
+        ("hydra_22k", "Hydra cells, 22k", False), ("human_pancreas", "Pancreas, 16k", True),
+        ("human_lung", "Lung, 32k", True), ("pbmc3k", "Blood cells, 2.6k", True),
+        ("paul15", "Blood progenitors, 2.7k", True)]
+LEIDEN_RES = ["leiden_res_0.2", "leiden_res_0.5", "leiden_res_1.0", "leiden_res_2.0", "leiden_res_5.0"]
+
+
+def methods_for(SC, BL, key):
+    """All method results for one dataset, FISSURE first."""
+    if key in SC["blind_holdout"]:
+        m = dict(SC["blind_holdout"][key]["methods"])
+        return m, SC["blind_holdout"][key]["N"]
+    m = dict(BL[key]["methods"])
+    m["fissure_gpu"] = SC["dev_fissure_gpu"][key]
+    m["fissure_cpu"] = SC["dev_fissure_cpu"][key]
+    return m, BL[key]["N"]
+
+
+def match_colors(y_pred, y_true, pal):
+    """Colour each predicted cluster by the true class it mostly holds; split classes get shades."""
+    out = np.zeros((len(y_pred), 3))
+    seen = {}
+    for k in np.unique(y_pred):
+        mk = y_pred == k
+        t = np.bincount(y_true[mk]).argmax()
+        j = seen.get(t, 0); seen[t] = j + 1
+        c = np.array(pal[t % len(pal)])
+        out[mk] = c if j == 0 else (c * (0.55 if j % 2 else 1.0) + (0 if j % 2 else 0.45) * (1 - c))
+    return out
+
+
+def plate2(D, SC, BL, out):
+    fig = plt.figure(figsize=(7.8, 7.0))
+    top, hT = 0.655, 0.262
+    w = hT * 7.0 / 7.8
+    axA = fig.add_axes([0.03, top, w, hT]); axB = fig.add_axes([0.03 + w + 0.018, top, w, hT])
+    wc = (0.99 - (0.03 + 2 * w + 0.018 + 0.04) - 0.012) / 2
+    xc = 0.03 + 2 * w + 0.018 + 0.04
+    axC1 = fig.add_axes([xc, top, wc, hT]); axC2 = fig.add_axes([xc + wc + 0.012, top, wc, hT])
+    axD1 = fig.add_axes([0.205, 0.105, 0.195, 0.44]); axD2 = fig.add_axes([0.415, 0.105, 0.195, 0.44])
+    axE = fig.add_axes([0.71, 0.255, 0.28, 0.29])
+
+    pal10 = [mpl.colors.to_rgb(c) for c in ("#2E3B8E", "#E6A020", "#2A9D8F", "#C0392B", "#7B5EA7",
+                                              "#5B8C3A", "#D9772B", "#56B4E9", "#B5567D", "#555555")]
+    # A, B: digits
+    z = D["mnist_70k"]
+    mm, _ = methods_for(SC, BL, "mnist_70k")
+    F, L = mm["fissure_gpu"], mm["leiden_res_1.0"]
+    scatter_all(axA, z["emb"], match_colors(z["y_fissure"], z["y_true"], pal10), s=0.6, alpha=0.7)
+    scatter_all(axB, z["emb"], match_colors(z["y_leiden"], z["y_true"], pal10), s=0.6, alpha=0.7)
+    n_true = len(np.unique(z["y_true"]))
+    def merged_split(y):
+        maj = [np.bincount(z["y_true"][y == k]).argmax() for k in np.unique(y)]
+        return n_true - len(set(maj)), len(maj) - len(set(maj))
+    (fm, fs), (lm, ls_) = merged_split(z["y_fissure"]), merged_split(z["y_leiden"])
+    def note(m, sp):
+        parts = ([f"{m} digit{'s' if m > 1 else ''} absorbed into another"] if m else []) + \
+                ([f"{sp} extra piece{'s' if sp > 1 else ''} (shades)"] if sp else [])
+        return "; ".join(parts) if parts else "one cluster per digit"
+    head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   NMI {f3(F['nmi'])}")
+    head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   NMI {f3(L['nmi'])}")
+    axA.set_xlabel(f"all {len(z['emb']):,} images, {n_true} digits\n{note(fm, fs)}", fontsize=6.6, color="#555555",
+                   loc="left", linespacing=1.4)
+    axB.set_xlabel(f"UMAP, coloured by majority digit\n{note(lm, ls_)}", fontsize=6.6, color="#555555",
+                   loc="left", linespacing=1.4)
+    panel_title(axA, "A", "Digits, no settings")
+    panel_title(axB, "B", "Digits, Leiden default (1.0)")
+
+    # C: pancreas
+    z = D["human_pancreas"]
+    mm, _ = methods_for(SC, BL, "human_pancreas")
+    F, L = mm["fissure_gpu"], mm["leiden_res_1.0"]
+    pal = [mpl.colors.to_rgb(c) for c in ("#2E3B8E", "#E6A020", "#2A9D8F", "#C0392B", "#7B5EA7", "#5B8C3A",
+                                           "#D9772B", "#56B4E9", "#B5567D", "#555555", "#0072B2", "#999933",
+                                           "#882255", "#44AA99")]
+    scatter_all(axC1, z["emb"], match_colors(z["y_fissure"], z["y_true"], pal), s=1.1, alpha=0.75)
+    scatter_all(axC2, z["emb"], match_colors(z["y_leiden"], z["y_true"], pal), s=1.1, alpha=0.75)
+    head(axC1, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   {F['time_s']:.2f} s")
+    head(axC2, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   {L['time_s']:.2f} s")
+    axC1.set_xlabel(f"UMAP, all {len(z['emb']):,} cells; {len(np.unique(z['y_true']))} annotated types",
+                    fontsize=6.6, color="#555555", loc="left")
+    panel_title(axC1, "C", "Held-out human pancreas")
+
+    # D: scorecard
+    ny = len(REAL)
+    first_blind = [i for i, r in enumerate(REAL) if r[2]][0]
+    for ax, met, lab in ((axD1, "ari", "Agreement with labels (ARI)"), (axD2, "nmi", "Shared information (NMI)")):
+        ax.axhspan(first_blind - 0.5, ny - 0.5, color=BAND, zorder=0, lw=0)
+        for i, (key, _, _) in enumerate(REAL):
+            mm, _ = methods_for(SC, BL, key)
+            rr = [mm[r][met] for r in LEIDEN_RES if r in mm]
+            ax.plot([min(rr), max(rr)], [i, i], color=GOLD, lw=2.6, alpha=0.35, solid_capstyle="round", zorder=1)
+            if "louvain" in mm:
+                ax.plot(mm["louvain"][met], i, "o", ms=3.6, mfc=GREY, mec="white", mew=0.4, zorder=2)
+            if "phenograph" in mm:
+                ax.plot(mm["phenograph"][met], i, "s", ms=3.4, mfc=GREY, mec="white", mew=0.4, zorder=2)
+            if "hdbscan_15" in mm:
+                ax.plot(mm["hdbscan_15"][met], i, "D", ms=3.2, mfc="white", mec=GREY, mew=0.8, zorder=2)
+            ax.plot(mm["leiden_res_1.0"][met], i, "o", ms=5.0, mfc=GOLD, mec="white", mew=0.5, zorder=3)
+            ax.plot(mm["fissure_gpu"][met], i, "o", ms=6.0, mfc=NAVY, mec="white", mew=0.6, zorder=4)
+        ax.set_ylim(ny - 0.5, -0.5); ax.set_xlim(-0.03, 1.03)
+        ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"]); ax.set_xlabel(lab)
+        ax.spines["left"].set_visible(False); ax.tick_params(axis="y", length=0)
+    axD1.set_yticks(range(ny), [r[1] for r in REAL]); axD2.set_yticks([])
+    axD2.text(1.0, first_blind - 0.33, "held out until the end", fontsize=6.3, color="#666666", ha="right", va="center")
+    hd = sorted(100 * methods_for(SC, BL, r[0])[0]["hdbscan_15"]["noise_frac"] for r in REAL
+                if "hdbscan_15" in methods_for(SC, BL, r[0])[0])
+    hs = [Line2D([], [], marker="o", ls="", ms=6, mfc=NAVY, mec="white", label="FISSURE (no settings)"),
+          Line2D([], [], marker="o", ls="", ms=5, mfc=GOLD, mec="white", label="Leiden, default resolution 1.0"),
+          Line2D([], [], color=GOLD, lw=2.6, alpha=0.35, label="Leiden, resolutions 0.2 to 5"),
+          Line2D([], [], marker="o", ls="", ms=3.6, mfc=GREY, mec="white", label="Louvain"),
+          Line2D([], [], marker="s", ls="", ms=3.4, mfc=GREY, mec="white", label="PhenoGraph"),
+          Line2D([], [], marker="D", ls="", ms=3.2, mfc="white", mec=GREY, mew=0.8, label=f"HDBSCAN ({hd[0]:.0f}\u2013{hd[-1]:.0f}% unassigned)")]
+    fig.legend(handles=hs, loc="lower left", bbox_to_anchor=(0.03, 0.005), ncol=3, fontsize=6.5,
+               handletextpad=0.5, columnspacing=1.4, labelspacing=0.5)
+    axD1.annotate("D", xy=(0, 1), xycoords="axes fraction", xytext=(-108, 7), textcoords="offset points",
+                  fontsize=11.5, fontweight="bold", color="#111111", annotation_clip=False)
+    axD1.annotate("Nine labelled datasets, no tuning", xy=(0, 1), xycoords="axes fraction", xytext=(-95, 8),
+                  textcoords="offset points", fontsize=8.3, color=INK, annotation_clip=False)
+
+    # E: wall clock
+    series = {"fissure_gpu": [], "fissure_cpu": [], "leiden_res_1.0": [], "phenograph": [], "hdbscan_15": []}
+    for key, _, _ in REAL:
+        mm, n = methods_for(SC, BL, key)
+        for s in series:
+            if s in mm:
+                series[s].append((n, mm[s]["time_s"]))
+    for k in ("atlas_1M_20cls_rare", "atlas_10M_20cls_rare"):
+        series["fissure_gpu"].append((SC["megascale_gpu"][k]["N"], SC["megascale_gpu"][k]["time_s"]))
+    style = {"fissure_gpu": (NAVY, "-", "o", 1.8, "FISSURE, GPU"), "fissure_cpu": (NAVY, "--", "o", 1.2, "FISSURE, CPU"),
+             "leiden_res_1.0": (GOLD, "-", "o", 1.4, "Leiden"), "phenograph": (GREY, "-", "s", 1.0, "PhenoGraph"),
+             "hdbscan_15": (GREY, ":", "D", 1.0, "HDBSCAN")}
+    ends = {}
+    for s, pts in series.items():
+        pts = sorted(pts); c, ls, mk, lw, name = style[s]
+        x, y = np.array(pts).T
+        axE.plot(x, y, ls=ls, marker=mk, color=c, lw=lw, ms=3.2 if s != "fissure_gpu" else 4,
+                 mfc="white" if s in ("fissure_cpu", "hdbscan_15") else c, mec=c, mew=0.8,
+                 zorder=4 if s.startswith("fissure") else 2)
+        ends[s] = (x[-1], y[-1], c, name)
+    axE.set_xscale("log"); axE.set_yscale("log")
+    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.08, 90)
+    axE.set_xticks([1e4, 1e5, 1e6, 1e7], ["10k", "100k", "1M", "10M"])
+    axE.set_yticks([0.1, 1, 10], ["0.1", "1", "10"]); axE.minorticks_off()
+    axE.set_xlabel("Points clustered (log scale)"); axE.set_ylabel("Seconds (log scale)")
+    off = {"fissure_gpu": (-30, -14, "center", "top"), "fissure_cpu": (6, -4, "left", "center"),
+           "leiden_res_1.0": (6, 1, "left", "center"), "phenograph": (-6, 4, "right", "bottom"),
+           "hdbscan_15": (6, 5, "left", "center")}
+    axE.text(1.3e6, 4.9, "FISSURE, GPU", fontsize=6.5, color=NAVY, fontweight="bold", ha="center", va="top")
+    for s, (x, y, c, name) in ends.items():
+        if s == "fissure_gpu":
+            continue
+        dx, dy, ha, va = off[s]
+        axE.annotate(name, xy=(x, y), xytext=(dx, dy), textcoords="offset points", fontsize=6.5,
+                     color=GOLD_INK if c == GOLD else ("#555555" if c == GREY else c), ha=ha, va=va,
+                     fontweight="bold" if s == "fissure_gpu" else "normal", path_effects=HALO)
+    axE.text(0.99, 0.03, "other methods were\nnot run beyond 70k", transform=axE.transAxes, fontsize=6.3,
+             color="#666666", ha="right", va="bottom")
+    panel_title(axE, "E", "Seconds from 2.6k to 10M points", dx=-30, up=7)
+
+    # E, lower: online assignment of new points
+    O = SC["online_predict_and_ood"]
+    rate = sorted(v["predict_cells_per_s"] for v in O.values())
+    auc = sorted(v["ood_novelty_auroc"] for v in O.values())
+    agree = sorted(100 * v["self_predict_agreement"] for v in O.values())
+    unchanged = not any(v["ref_mutated"] for v in O.values())
+    y0 = 0.158
+    fig.text(0.675, y0, "Adding new points to a finished clustering", fontsize=7.4, fontweight="bold", color=INK)
+    facts = [(f"{rate[0] / 1e3:.0f}k\u2013{rate[1] / 1e3:.0f}k", "points assigned\nper second"),
+             (f"{agree[0]:.2f}\u2013{agree[1]:.2f}%", "fitted points given\ntheir own label again"),
+             (f"{auc[0]:.2f}\u2013{auc[1]:.2f}", "AUROC flagging\nunseen classes")]
+    for i, (big, small) in enumerate(facts):
+        x = 0.675 + [0, 0.105, 0.232][i]
+        fig.text(x, y0 - 0.043, big, fontsize=8.0, color=NAVY, fontweight="bold")
+        fig.text(x, y0 - 0.053, small, fontsize=6.3, color="#444444", va="top", linespacing=1.25)
+    fig.text(0.675, 0.052, "Hydra cells, digits" +
+             ("; fitted clustering unchanged" if unchanged else ""), fontsize=6.3,
+             color="#666666", va="top")
+
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(out, f"fig2_benchmarks_and_blind_eval.{ext}"), dpi=300)
+    plt.close(fig)
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True, help="directory holding the *.npz embeddings and labels")
+    ap.add_argument("--out", default=os.path.join(here, "..", "figures"))
+    a = ap.parse_args()
+
+    def load_json(name):
+        for d in (here, a.data):
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                return json.load(open(p))
+        raise FileNotFoundError(name)
+
+    SC, BL = load_json("final_scorecard.json"), load_json("baselines_dev.json")
+    D = {k: np.load(os.path.join(a.data, k + ".npz")) for k in
+         ("null_iso_gauss_10k", "null_swiss_roll_3d_15k", "rare_extreme_50k", "mnist_70k", "human_pancreas")}
+    os.makedirs(a.out, exist_ok=True)
+    plate1(D, SC, BL, a.out)
+    plate2(D, SC, BL, a.out)
+
+
+if __name__ == "__main__":
+    main()
