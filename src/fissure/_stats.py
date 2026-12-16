@@ -229,16 +229,12 @@ def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[
         lam = 1.0 if denom <= 1e-15 else min(max(sum_v_off / denom, 0.0), 1.0)
         if lam >= 1.0 - 1e-15:
             w_std = diff_std
-        elif lam <= 1e-12:
-            # Degenerate zero-shrinkage guard
-            C = (Z.T @ Z) / float(n)
-            C_sh = (1.0 - lam) * C + lam * np.eye(D, dtype=np.float64)
-            w_std = np.linalg.solve(C_sh, diff_std)
         else:
-            alpha_w = (1.0 - lam) / (lam * float(n))
+            lam_eff = max(lam, 1e-9)
+            alpha_w = (1.0 - lam_eff) / (lam_eff * float(n))
             M_dual = np.eye(n, dtype=np.float64) + alpha_w * G
             Zd = Z @ diff_std
-            w_std = (diff_std - alpha_w * (Z.T @ np.linalg.solve(M_dual, Zd))) / lam
+            w_std = (diff_std - alpha_w * (Z.T @ np.linalg.solve(M_dual, Zd))) / lam_eff
     else:
         C = (Z.T @ Z) / float(n)
         Z2 = Z * Z

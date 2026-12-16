@@ -99,6 +99,15 @@ def test_monotone_power_and_low_dim_continuity():
     Xw = rw.standard_normal((150, 5000)).astype(np.float32)
     assert Fissure(device="cpu").fit(Xw).n_clusters_ == 1
 
+    # Bridged 10D Gaussians (20% uniform bridge across d=12) must remain separated (Issue #1 regression)
+    r_br = np.random.default_rng(12120)
+    X_br = np.vstack([
+        r_br.standard_normal((1600, 10)),
+        r_br.standard_normal((1600, 10)) + np.eye(1, 10)[0] * 12.0,
+        np.column_stack([r_br.uniform(0.0, 12.0, 800), r_br.standard_normal((800, 9))]),
+    ]).astype(np.float32)
+    assert Fissure(device="cpu").fit(X_br).n_clusters_ >= 2
+
     # 10D 8-sigma bimodal
     for sd in (401, 402):
         r = np.random.default_rng(sd)
@@ -109,7 +118,7 @@ def test_monotone_power_and_low_dim_continuity():
         assert m.n_clusters_ == 2
         assert adjusted_rand_score([0] * 2000 + [1] * 2000, m.labels_) > 0.99
 
-    # 50D 5-sigma bimodal (direct Boruvka hierarchy, zero Stage-2 rescue needed!)
+    # 50D 5-sigma bimodal (direct Boruvka hierarchy)
     r5 = np.random.default_rng(501)
     Xa = r5.standard_normal((2500, 50)).astype(np.float32)
     Xb = r5.standard_normal((2500, 50)).astype(np.float32)

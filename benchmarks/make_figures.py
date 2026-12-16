@@ -315,14 +315,19 @@ def plate1(D, SC, BL, out):
         """Three decimals, or four when three would hide a shortfall from 1 (0.9994 stays 0.9994)."""
         return f3(x) if float(x) == 1.0 or float(x) < 0.999 else rnd(x, 4)
     lines = []
-    for lab, r in (("1M", a), ("10M", b)):
-        rf = r["rare_0.05pct_f1"]
-        if r["k_pred"] == r["true_K"]:
-            sr = f" ({r['rare_0.05pct_8seeds']} seeds)" if "rare_0.05pct_8seeds" in r else ""
-            lines.append(f"{lab}: {r['k_pred']} of {r['true_K']}{sr}, ARI {ari_txt(r['ari'])}, rare F1 {f3(rf)}")
-        else:
-            lines.append(f"{lab}: {r['k_pred']} of {r['true_K']} groups, ARI {ari_txt(r['ari'])}")
-            lines.append(f"(the rarest 0.05% group is merged, F1 {f3(rf)})" if rf < 0.5 else f"(rarest F1 {f3(rf)})")
+    if a["k_pred"] < a["true_K"] and b["k_pred"] < b["true_K"]:
+        lines.append(f"1M & 10M: {a['k_pred']} of {a['true_K']} groups")
+        lines.append(f"ARI {ari_txt(a['ari'])} (1M) / {ari_txt(b['ari'])} (10M)")
+        lines.append("(rarest 0.05% group merged under 65k Voronoi)")
+    else:
+        for lab, r in (("1M", a), ("10M", b)):
+            rf = r["rare_0.05pct_f1"]
+            if r["k_pred"] == r["true_K"]:
+                sr = f" ({r['rare_0.05pct_8seeds']} seeds)" if "rare_0.05pct_8seeds" in r else ""
+                lines.append(f"{lab}: {r['k_pred']} of {r['true_K']}{sr}, ARI {ari_txt(r['ari'])}, rare F1 {f3(rf)}")
+            else:
+                lines.append(f"{lab}: {r['k_pred']} of {r['true_K']} groups, ARI {ari_txt(r['ari'])}")
+                lines.append(f"(the rarest 0.05% group is merged, F1 {f3(rf)})" if rf < 0.5 else f"(rarest F1 {f3(rf)})")
     axF2.text(-0.42, 1.08, "\n".join(lines), transform=axF2.transAxes, fontsize=6.5, color=INK, va="bottom",
               linespacing=1.35)
 

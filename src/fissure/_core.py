@@ -191,7 +191,7 @@ class Fissure:
     binomial valley test along both the closed-form Schäfer-Strimmer Fisher discriminant and
     the Coifman-Lafon Fiedler intrinsic arc-length coordinate.
 
-    Zero dataset-specific clustering knobs (no resolution, no min_cluster_size, no bandwidth).
+    Zero dataset-specific clustering knobs (no user-facing resolution, min_cluster_size, or bandwidth).
 
     Parameters
     ----------
@@ -479,9 +479,12 @@ class Fissure:
             self._k_ref = k_ref
             self._is_megascale = False
         else:
-            # Megascale memory/runtime path: compress to <= 65,536 float64-accumulated Voronoi centroids
+            # Megascale memory/runtime path: canonically order rows BEFORE Voronoi seeding so
+            # clustering is strictly row-permutation-invariant at all scales (including N > 150k).
+            canon_ord = canonical_row_order(Xc)
+            Xc_ord = np.ascontiguousarray(Xc[canon_ord], dtype=np.float32)
             n_micro = 65_536
-            cents, cell_to_micro = _megascale_voronoi_coarsen(Xc, n_micro=n_micro, device=dev)
+            cents, cell_to_micro_ord = _megascale_voronoi_coarsen(Xc_ord, n_micro=n_micro, device=dev)
             canon_m = canonical_row_order(cents)
             cents_ord = np.ascontiguousarray(cents[canon_m], dtype=np.float32)
             m_lbl_ord, linkage, rho_m_ord, tau2_m_ord, k_m, stats = self._fit_core(cents_ord, dev)
@@ -493,7 +496,8 @@ class Fissure:
             tau2_m = np.empty(len(cents), dtype=np.float64)
             tau2_m[canon_m] = tau2_m_ord
 
-            labels = m_lbl[cell_to_micro]
+            labels = np.empty(N, dtype=np.int32)
+            labels[canon_ord] = m_lbl[cell_to_micro_ord]
             self.labels_ = labels
             self.n_clusters_ = int(stats["K"])
             self.linkage_ = linkage

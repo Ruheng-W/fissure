@@ -627,33 +627,33 @@
       "D": 32,
       "k_pred": 1,
       "null_pass": true,
-      "time_s": 12.19,
+      "time_s": 13.7,
       "peak_vram_gb": 4.32
     },
     "atlas_1M_20cls_rare": {
       "N": 1000000,
       "D": 32,
       "true_K": 20,
-      "k_pred": 20,
-      "ari": 1.0,
-      "rare_0.05pct_f1": 1.0,
-      "time_s": 9.3,
+      "k_pred": 19,
+      "ari": 0.9994,
+      "rare_0.05pct_f1": 0.0114,
+      "rare_0.05pct_8seeds": "0/8",
+      "time_s": 10.05,
       "peak_vram_gb": 4.32,
-      "runs_3_bit_identical": true,
-      "rare_0.05pct_8seeds": "1/8"
+      "runs_3_bit_identical": true
     },
     "atlas_10M_20cls_rare": {
       "N": 10000000,
       "D": 32,
       "true_K": 20,
       "k_pred": 19,
-      "ari": 0.9994,
-      "rare_0.05pct_f1": 0.0114,
-      "time_s": 42.33,
+      "ari": 0.9988,
+      "rare_0.05pct_f1": 0.0053,
+      "time_s": 52.14,
       "peak_vram_gb": 4.32
     }
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "adversarial_multiseed": {
     "swiss_roll_15k_pub_12seeds": "11/12",
     "smooth_traj_10k_pub_12seeds": "12/12",
