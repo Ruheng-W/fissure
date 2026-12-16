@@ -272,3 +272,23 @@ def test_dense_fisher_singular_shrinkage_guard():
     model = Fissure(device="cpu").fit(X)
     assert model.n_clusters_ == 2
     assert np.all(np.isfinite(model.labels_))
+
+
+def test_predict_rejects_sliced_anndata_reference():
+    """Reconstructing a non-megascale predictor from a sliced AnnData raises instead of misaligning labels."""
+    ad = pytest.importorskip("anndata")
+    from fissure import tl
+
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((200, 2)).astype(np.float32)
+    X[100:, 0] += 10.0
+    adata = ad.AnnData(X)
+    tl.fissure(adata, device="cpu")
+
+    # Full fitted reference transfers cluster 1 onto cluster-1 query cells accurately.
+    q_full = tl.predict(adata[100:].copy(), adata, device="cpu", copy=True)
+    assert set(q_full.obs["fissure"].astype(str)) == {"1"}
+
+    # Sliced reference retains uns["fissure"] from 200 cells while X has 100 rows; must fail loudly.
+    with pytest.raises(ValueError, match="does not match fitted Fissure metadata"):
+        tl.predict(adata[100:].copy(), adata[100:], device="cpu", copy=True)

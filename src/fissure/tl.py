@@ -102,6 +102,12 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     else:
         rep_ref = str(meta["params"]["use_rep"])
         X_raw = _extract_matrix(ref, use_rep=rep_ref)
+        if X_raw.shape[0] != len(model._labels_ref) or X_raw.shape[1] != model._mean_.shape[0]:
+            raise ValueError(
+                f"Reference AnnData shape {X_raw.shape} does not match fitted Fissure metadata "
+                f"in uns[{key_ref!r}] ({len(model._labels_ref)}, {model._mean_.shape[0]}); "
+                "pass the full fitted reference or refit this subset."
+            )
         X_c = (X_raw.astype(np.float64) - model._mean_[None, :]).astype(np.float32)
         canon_ord = canonical_row_order(X_c)
         model._X_ref = np.ascontiguousarray(X_c[canon_ord], dtype=np.float32)
