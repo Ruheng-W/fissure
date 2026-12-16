@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fissure-cluster"
-version = "0.3.0"
-description = "Parameter-free multiscale statistical-flow hierarchical clustering for single-cell and high-dimensional data"
+version = "0.4.0"
+description = "Zero-tuning multiscale statistical-flow hierarchical clustering for single-cell and high-dimensional data"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

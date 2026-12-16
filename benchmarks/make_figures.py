@@ -106,7 +106,7 @@ def plate1(D, SC, BL, out):
     axD = fig.add_axes([0.035, bot, 0.29, hB])
     axE = fig.add_axes([0.345, bot, 0.29, hB])
     axF1 = fig.add_axes([0.765, bot + 0.2, 0.225, 0.155])
-    axF2 = fig.add_axes([0.775, bot + 0.005, 0.205, 0.125])
+    axF2 = fig.add_axes([0.775, bot + 0.005, 0.205, 0.108])
 
     # A: featureless Gaussian
     z = D["null_iso_gauss_10k"]
@@ -164,8 +164,16 @@ def plate1(D, SC, BL, out):
                 txt, tc = str(r["k_pred"]), "#3A2500"
             axC.add_patch(Rectangle((j + 0.04, i + 0.06), 0.92, 0.88, fc=fc, ec="none"))
             axC.text(j + 0.5, i + 0.52, txt, ha="center", va="center", fontsize=5.6 if txt.endswith("%") else 6.6, color=tc)
-    axC.text(-3.2, nr + 0.25, "Number: clusters reported (truth is 1)\nGrey %: points left unassigned\n\u2013 : not run at this size",
-             fontsize=6.3, color="#444444", va="top", linespacing=1.5)
+    adv = SC.get("adversarial_multiseed", {})
+    ms_note = ""
+    if "swiss_roll_15k_pub_24fresh" in adv:
+        ms_note = (
+            f"\n24 fresh seeds (K=1): Swiss {adv['swiss_roll_15k_pub_24fresh']},\n"
+            f"traj {adv['smooth_traj_10k_pub_24fresh']}, sheet {adv['uniform_sheet_10k_pub_24fresh']}"
+        )
+    axC.text(-3.2, nr + 0.25,
+             "Number: clusters reported (truth is 1)\nGrey %: points left unassigned\n\u2013 : not run at this size" + ms_note,
+             fontsize=6.0, color="#444444", va="top", linespacing=1.42)
     axC.annotate("C", xy=(0, 1), xycoords="axes fraction", xytext=(-78, 44), textcoords="offset points",
                  fontsize=11.5, fontweight="bold", color="#111111", annotation_clip=False)
     axC.annotate("Seven structureless inputs", xy=(0, 1), xycoords="axes fraction", xytext=(-65, 45),
@@ -181,50 +189,47 @@ def plate1(D, SC, BL, out):
     rare_ids = [k for k in np.argsort(np.bincount(yt)) if k != giant]
     scatter_all(axD, emb, many_colors(L["k_pred"], 11)[z["y_leiden"]], s=0.8, alpha=0.75)
     head(axD, "Leiden", GOLD_INK, f"{L['k_pred']} clusters reported")
-    axD.text(0.97, 0.03, f"largest piece: {pct(L['giant_dom_frac'])}% of\nthe big population\nARI {f3(L['ari'])}",
+    axD.text(0.97, 0.03, f"largest piece: {pct(L['giant_dom_frac'])}% of\nthe big population\nrare-group F1 {f3(L['rare_f1'])}\nARI {f3(L['ari'])}",
              transform=axD.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
     axD.set_xlabel(f"UMAP, all {n:,} points", fontsize=6.6, color="#555555", loc="left")
     panel_title(axD, "D", "A single big population is cut apart", dx=-2)
 
     yf = z["y_fissure"]
-    gf = np.bincount(yf).argmax()
+    gf = np.bincount(yf).argmax()                    # the cluster holding the big population
     m = yf == gf
-    order = np.random.default_rng(0).permutation(np.flatnonzero(m))
+    order = np.random.default_rng(0).permutation(np.flatnonzero(m & (yt == giant)))
     axE.scatter(emb[order, 0], emb[order, 1], c=LIGHT, s=0.8, alpha=0.7, linewidths=0, rasterized=True)
-    cx, cy = emb[:, 0].mean(), emb[:, 1].mean()
     used = {}
-    for k in np.unique(yf):
+    for k in np.unique(yf):                          # clusters other than the big one: a rare group separated
         if k == gf:
             continue
         mk = yf == k
-        tk = np.bincount(yt[mk], minlength=yt.max() + 1).argmax()   # true population it matches
+        tk = np.bincount(yt[mk], minlength=yt.max() + 1).argmax()
         col = RARE[rare_ids.index(tk) % len(RARE)] if tk in rare_ids else GREY
         axE.scatter(emb[mk, 0], emb[mk, 1], c=col, s=7, alpha=0.95, linewidths=0.25, edgecolors="white",
                     rasterized=True, zorder=3)
-        used[tk] = (emb[mk].mean(0), col)
-    axE.margins(0.03); embed_frame(axE)
-    axE.set_xlim(axD.get_xlim()); axE.set_ylim(axD.get_ylim())
-    xlo, xhi = axE.get_xlim()
+        if tk in rare_ids:
+            used[tk] = (emb[mk].mean(0), col)
     missed = [tk for tk in rare_ids if tk not in used]
-    for tk in missed:                                # rare groups absorbed into the big cluster: open rings
-        mk = yt == tk
-        axE.scatter(emb[mk, 0], emb[mk, 1], s=9, facecolors="none", edgecolors="#555555", linewidths=0.5,
+    for tk in missed:                                # rare groups left inside the big cluster: open grey rings
+        mk = (yt == tk) & m
+        axE.scatter(emb[mk, 0], emb[mk, 1], s=8, facecolors="none", edgecolors="#6B6B6B", linewidths=0.45,
                     rasterized=True, zorder=3)
-        used[tk] = (emb[mk].mean(0), "#555555")
+        used[tk] = (emb[yt == tk].mean(0), "#555555")
+    embed_frame(axE)
+    axE.set_xlim(axD.get_xlim()); axE.set_ylim(axD.get_ylim())
     fig.canvas.draw()
     tr = axE.transData.transform
     cents = {tk: tr(c) for tk, (c, _) in used.items()}
-    rare_px = tr(emb[yf != gf])
+    rare_px = tr(emb[yt != giant])
     cands = [((9, 0), "left", "center"), ((-9, 0), "right", "center"), ((0, 8), "center", "bottom"), ((0, -8), "center", "top")]
     (ax0, ay0), (ax1, ay1) = tr((axE.get_xlim()[0], axE.get_ylim()[0])), tr((axE.get_xlim()[1], axE.get_ylim()[1]))
     px = fig.dpi / 72.0
     placed = []
     for tk, (c, col) in used.items():
-        share = 100 * (yt == tk).sum() / n
-        txt = f"{rnd(share, 2)}%" + (", missed" if tk in missed else "")
+        txt = f"{pct((yt == tk).sum() / n, 2)}%"
         wpx, hpx = 0.62 * 6.6 * len(txt) * px, 8 * px
-        own = np.hypot(*(rare_px - cents[tk]).T) < 1e-9
-        best, bscore = cands[0], -np.inf
+        best, bscore, bbox = cands[0], -np.inf, None
         for (dx, dy), ha, va in cands:               # label where it is farthest from every other rare point
             x0 = cents[tk][0] + dx * px - (wpx if ha == "right" else wpx / 2 if ha == "center" else 0)
             y0 = cents[tk][1] + dy * px - (hpx if va == "top" else hpx / 2 if va == "center" else 0)
@@ -241,20 +246,33 @@ def plate1(D, SC, BL, out):
             if score > bscore:
                 best, bscore, bbox = ((dx, dy), ha, va), score, (x0, y0, wpx, hpx)
         (dx, dy), ha, va = best
-        placed.append(bbox)
+        if bbox is not None:
+            placed.append(bbox)
         axE.annotate(txt, xy=c, xytext=(dx, dy), textcoords="offset points", ha=ha, va=va, fontsize=6.6, color=col,
                      fontweight="normal" if tk in missed else "bold", path_effects=HALO, zorder=5)
-    head(axE, "FISSURE", NAVY, f"{F['k_pred']} clusters reported")
-    axE.text(0.97, 0.03, f"big population: {pct(F['giant_dom'])}%\nin one piece\nARI {f3(F['ari'])}\nrare-group F1 {f3(F['rare_f1'])}",
+    nfound = len(rare_ids) - len(missed)
+    head(axE, "FISSURE", NAVY, f"{F['k_pred']} cluster{'s' if F['k_pred'] != 1 else ''} reported")
+    axE.text(0.97, 0.03, f"big population: {pct(F['giant_dom'])}%\nin one piece\n{nfound} of {len(rare_ids)} rare groups separated\n"
+                         f"rare-group F1 {f3(F['rare_f1'])}\nARI {f3(F['ari'])}",
              transform=axE.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
     gx, gy = emb[yt == giant].mean(0)
-    axE.text(gx, gy, f"one population\n({pct((yt == giant).sum() / n, 1)}% of points)", ha="center", va="center",
+    axE.text(gx, gy, f"big population\n({pct((yt == giant).sum() / n, 1)}% of points)", ha="center", va="center",
              fontsize=6.4, color="#666666")
-    words = ["none", "one", "two", "three", "four", "five", "six"]
-    nfound = len(rare_ids) - len(missed)
-    axE.set_xlabel("colour: rare groups found (share of points)" + ("; rings: missed" if missed else ""),
-                   fontsize=6.6, color="#555555", loc="left")
-    panel_title(axE, "E", f"Kept whole, {'all ' + words[nfound] if not missed else words[nfound] + ' of ' + words[len(rare_ids)]} rare found", dx=-2)
+    key = []
+    if nfound:
+        key.append("colour: rare groups separated")
+    if missed:
+        key.append("rings: rare groups not separated")
+    axE.set_xlabel("; ".join(key) + " (share of points)", fontsize=6.6, color="#555555", loc="left")
+    if not missed:
+        ttl = "Kept whole, every rare group separated"
+    elif nfound == 0:
+        ttl = "Kept whole, rare groups merged in"
+    else:
+        ttl = f"Kept whole, {nfound} of {len(rare_ids)} rare groups separated"
+    if F["giant_splits"] != 1:
+        ttl = f"{nfound} of {len(rare_ids)} rare groups separated"
+    panel_title(axE, "E", ttl, dx=-2)
 
     # F1: hierarchy
     H = SC["hierarchy_consistency"]
@@ -274,7 +292,8 @@ def plate1(D, SC, BL, out):
                       fontsize=6.6, color=NAVY, fontweight="bold")
     axF1.annotate("F", xy=(0, 1), xycoords="axes fraction", xytext=(-58, 29), textcoords="offset points",
                   fontsize=11.5, fontweight="bold", color="#111111", annotation_clip=False)
-    axF1.annotate("Three nested levels, all exact", xy=(0, 1), xycoords="axes fraction", xytext=(-45, 30),
+    exact = all(float(f3(H[k][lv + "_ari"])) == 1.0 for k, _ in hrows for lv, _ in levels)
+    axF1.annotate("Three nested levels, all exact" if exact else "Three nested levels from one run", xy=(0, 1), xycoords="axes fraction", xytext=(-45, 30),
                   textcoords="offset points", fontsize=8.3, color=INK, annotation_clip=False)
 
     # F2: scaling
@@ -292,8 +311,20 @@ def plate1(D, SC, BL, out):
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="bottom", ha="center")
     axF2.annotate(f"{rnd(b['time_s'], 1)} s\n{rnd(b['peak_vram_gb'], 1)} GB", xy=(b["N"], b["time_s"]), xytext=(9, -8),
                   textcoords="offset points", fontsize=6.5, color=NAVY, va="top", ha="center")
-    axF2.text(-0.12, 1.1, f"ARI {f3(a['ari'])}, rare F1 {f3(a['rare_0.05pct_f1'])} at both sizes",
-              transform=axF2.transAxes, fontsize=6.5, color=INK)
+    def ari_txt(x):
+        """Three decimals, or four when three would hide a shortfall from 1 (0.9994 stays 0.9994)."""
+        return f3(x) if float(x) == 1.0 or float(x) < 0.999 else rnd(x, 4)
+    lines = []
+    for lab, r in (("1M", a), ("10M", b)):
+        rf = r["rare_0.05pct_f1"]
+        if r["k_pred"] == r["true_K"]:
+            sr = f" ({r['rare_0.05pct_8seeds']} seeds)" if "rare_0.05pct_8seeds" in r else ""
+            lines.append(f"{lab}: {r['k_pred']} of {r['true_K']}{sr}, ARI {ari_txt(r['ari'])}, rare F1 {f3(rf)}")
+        else:
+            lines.append(f"{lab}: {r['k_pred']} of {r['true_K']} groups, ARI {ari_txt(r['ari'])}")
+            lines.append(f"(the rarest 0.05% group is merged, F1 {f3(rf)})" if rf < 0.5 else f"(rarest F1 {f3(rf)})")
+    axF2.text(-0.42, 1.08, "\n".join(lines), transform=axF2.transAxes, fontsize=6.5, color=INK, va="bottom",
+              linespacing=1.35)
 
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(out, f"fig1_null_and_resolution_limit.{ext}"), dpi=300)
@@ -358,7 +389,7 @@ def plate2(D, SC, BL, out):
         return n_true - len(set(maj)), len(maj) - len(set(maj))
     (fm, fs), (lm, ls_) = merged_split(z["y_fissure"]), merged_split(z["y_leiden"])
     def note(m, sp):
-        parts = ([f"{m} digit{'s' if m > 1 else ''} absorbed into another"] if m else []) + \
+        parts = ([f"{m} digit{'s' if m > 1 else ''} merged"] if m else []) + \
                 ([f"{sp} extra piece{'s' if sp > 1 else ''} (shades)"] if sp else [])
         return "; ".join(parts) if parts else "one cluster per digit"
     head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters  ARI {f3(F['ari'])}  NMI {f3(F['nmi'])}  {rnd(F['time_s'], 2)} s")
@@ -406,10 +437,6 @@ def plate2(D, SC, BL, out):
         ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"]); ax.set_xlabel(lab)
         ax.spines["left"].set_visible(False); ax.tick_params(axis="y", length=0)
     axD1.set_yticks(range(ny), [r[1] for r in REAL]); axD2.set_yticks([])
-    ib = [r[0] for r in REAL].index("pbmc3k")
-    mb, _ = methods_for(SC, BL, "pbmc3k")
-    axD1.text(0.99, ib + 0.4, f"rare-type F1: {f3(mb['fissure_gpu']['rare_f1'])} (Leiden {f3(mb['leiden_res_1.0']['rare_f1'])})",
-              fontsize=6.0, color=NAVY, ha="right", va="center")
     axD2.text(1.0, first_blind - 0.33, "held out in v0.1.0", fontsize=6.3, color="#666666", ha="right", va="center")
     hd = sorted(methods_for(SC, BL, r[0])[0]["hdbscan_15"]["noise_frac"] for r in REAL
                 if "hdbscan_15" in methods_for(SC, BL, r[0])[0])

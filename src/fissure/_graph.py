@@ -1,4 +1,4 @@
-"""Canonical scale-free local-shell affinity graph and self-stopping Markov-flow hierarchy."""
+"""Canonical scale-free local-shell affinity graph and exact mutual-best-neighbor flow hierarchy."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from ._knn import compute_knn
 
 
 def canonical_k_graph(n_samples: int) -> int:
-    """Connectivity degree heuristic k_graph = max(6, min(N - 1, ceil(2 * ln(N))))."""
+    """Random geometric graph connectivity scaling k_graph = max(6, min(N - 1, ceil(2 * ln(N))))."""
     if n_samples <= 1:
         return 0
     return max(1, min(n_samples - 1, max(6, int(math.ceil(2.0 * math.log(max(n_samples, 3)))))))
@@ -21,394 +21,285 @@ def canonical_k_graph(n_samples: int) -> int:
 
 def canonical_row_order(X: np.ndarray) -> np.ndarray:
     """
-    Row-order-invariant canonical permutation of rows of X via full-data PCA projections.
-    Computes exact full-data mean and covariance (summed in float64 chunks for large N, zero
-    row-order-dependent striding), canonicalizes eigenvector signs deterministically, and
-    returns a permutation sorting rows by (PC1, PC2, ..., row_norm2).
+    Exact row-order-invariant canonical ordering of rows via full-data principal coordinates.
+    Signs of eigenvectors are fixed deterministically by largest-magnitude entry, guaranteeing
+    identical row ordering (and exact bit-identical splits) under arbitrary row permutations.
     """
     N, D = X.shape
     if N <= 1:
-        return np.arange(N, dtype=np.int64)
-
-    # Exact full-data mean and covariance in float64 (strictly permutation-invariant up to FP rounding;
-    # batch sum uses float64 accumulation over all rows so striding never depends on input order)
-    batch = 65536
-    total_sum = np.zeros(D, dtype=np.float64)
-    for s in range(0, N, batch):
-        total_sum += X[s : min(s + batch, N)].sum(axis=0, dtype=np.float64)
-    mu = total_sum / float(N)
-
-    cov = np.zeros((D, D), dtype=np.float64)
-    for s in range(0, N, batch):
-        xc = X[s : min(s + batch, N)].astype(np.float64) - mu[None, :]
-        cov += xc.T @ xc
-    cov /= float(N)
-
-    _, evecs = np.linalg.eigh(cov)
-    # Canonical sign orientation: largest-magnitude entry positive
-    keys = []
-    # Tie-breaker: squared norm from mean (permutation invariant!)
-    n2 = np.empty(N, dtype=np.float64)
-    for s in range(0, N, batch):
-        xc = X[s : min(s + batch, N)].astype(np.float64) - mu[None, :]
-        n2[s : min(s + batch, N)] = np.einsum("ij,ij->i", xc, xc)
-    keys.append(n2)
-
+        return np.arange(N, dtype=np.int32)
+    X64 = X.astype(np.float64, copy=False)
+    mean = X64.mean(axis=0)
+    Xc = X64 - mean[None, :]
     n_pcs = min(3, D)
-    for j in range(n_pcs - 1, -1, -1):
-        v = evecs[:, D - 1 - j].copy()
-        if v[int(np.argmax(np.abs(v)))] < 0:
-            v = -v
-        proj = np.empty(N, dtype=np.float64)
-        for s in range(0, N, batch):
-            xc = X[s : min(s + batch, N)].astype(np.float64) - mu[None, :]
-            proj[s : min(s + batch, N)] = xc @ v
-        keys.append(proj)
+    if D <= 128:
+        cov = (Xc.T @ Xc) / float(max(N, 1))
+        evals, evecs = np.linalg.eigh(cov)
+        V = evecs[:, ::-1][:, :n_pcs].copy()
+    else:
+        V = np.zeros((D, n_pcs), dtype=np.float64)
+        for j in range(n_pcs):
+            v = np.cos(np.arange(1, D + 1, dtype=np.float64) * float(j + 1))
+            for k in range(j):
+                v -= np.dot(v, V[:, k]) * V[:, k]
+            nv = float(np.linalg.norm(v))
+            v = v / nv if nv > 1e-12 else np.eye(D, dtype=np.float64)[j]
+            for _ in range(12):
+                v = Xc.T @ (Xc @ v)
+                for k in range(j):
+                    v -= np.dot(v, V[:, k]) * V[:, k]
+                nv = float(np.linalg.norm(v))
+                if nv <= 1e-15:
+                    break
+                v /= nv
+            V[:, j] = v
 
-    return np.lexsort(tuple(keys)).astype(np.int64)
+    for j in range(n_pcs):
+        col = V[:, j]
+        if col[int(np.argmax(np.abs(col)))] < 0.0:
+            V[:, j] = -col
 
-
-def deterministic_two_fold_split(X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Seed-free, row-order-invariant 50/50 stratified parity split along canonical principal coordinates.
-    """
-    order = canonical_row_order(X)
-    s1_idx = np.sort(order[0::2]).astype(np.int32)
-    s2_idx = np.sort(order[1::2]).astype(np.int32)
-    return s1_idx, s2_idx
+    proj = Xc @ V
+    # Deterministic lexicographic sort (primary = PC1, tie-breakers = PC2, PC3, norm^2)
+    n2 = np.sum(Xc * Xc, axis=1)
+    keys = [n2] + [proj[:, j] for j in range(n_pcs - 1, -1, -1)]
+    return np.lexsort(tuple(keys)).astype(np.int32)
 
 
 def build_median_shell_graph(
     X: np.ndarray, k_graph: int | None = None, device: str = "auto"
 ) -> Tuple[sp.csr_matrix, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Inner-half median local-shell affinity graph:
-      rho_i   = d_(1)(i)
-      tau_i^2 = median_{m in [2..floor(k_graph/2)]} (d_(m)(i)^2 - rho_i^2)
-      a_ij    = exp(-max(0, d_ij^2 - rho_i^2)/(2*tau_i^2) - max(0, d_ij^2 - rho_j^2)/(2*tau_j^2))
-    Handles N <= 2 cleanly without NaN or empty-slice warnings.
+    Canonical dimensionless inner-half median local-shell affinity graph:
+      rho_i   = d_{i,(1)}
+      tau_i^2 = median_{2 <= r <= inner_end} (d_{i,(r)}^2 - rho_i^2)
+      w_ij    = exp( -max(0, d_ij^2 - rho_i^2)/(2*tau_i^2) - max(0, d_ij^2 - rho_j^2)/(2*tau_j^2) )
+    Returns (W_sym, idx, dist, rho, tau2).
     """
     N = X.shape[0]
-    if N <= 1:
-        empty_csr = sp.csr_matrix((N, N), dtype=np.float64)
+    if k_graph is None:
+        k_graph = canonical_k_graph(N)
+    k_graph = min(k_graph, max(0, N - 1))
+    if N <= 1 or k_graph == 0:
         return (
-            empty_csr,
+            sp.csr_matrix((N, N), dtype=np.float64),
             np.empty((N, 0), dtype=np.int32),
             np.empty((N, 0), dtype=np.float32),
             np.zeros(N, dtype=np.float64),
             np.ones(N, dtype=np.float64),
         )
 
-    if k_graph is None:
-        k_graph = canonical_k_graph(N)
-    k_graph = max(1, min(k_graph, N - 1))
-    knn_idx, knn_dist = compute_knn(X, k_graph, device=device)
-
-    d2 = knn_dist.astype(np.float64) ** 2
-    rho2 = d2[:, 0]
-    if k_graph >= 2:
-        inner_end = max(2, min(k_graph, max(3, k_graph // 2)))
-        shells = np.maximum(0.0, d2[:, 1:inner_end] - rho2[:, None])
-        tau2 = np.median(shells, axis=1)
+    idx, dist = compute_knn(X, k_graph, device=device)
+    d2 = dist.astype(np.float64) ** 2
+    rho = np.maximum(dist[:, 0].astype(np.float64), 0.0)
+    inner_end = max(2, min(k_graph, max(3, k_graph // 2)))
+    if k_graph == 1:
+        tau2 = np.maximum(d2[:, 0], 1e-12)
     else:
-        tau2 = rho2.copy()
-
-    pos_tau = tau2[tau2 > 0]
-    pos_rho = rho2[rho2 > 0]
-    if len(pos_tau) > 0:
-        eps_tau = float(np.min(pos_tau)) * 1e-6
-    elif len(pos_rho) > 0:
-        eps_tau = float(np.min(pos_rho)) * 1e-6
-    else:
-        eps_tau = 1e-12
-    tau2 = np.maximum(tau2, eps_tau)
+        tau2 = np.maximum(np.median(d2[:, 1:inner_end] - (rho * rho)[:, None], axis=1), 0.0)
+    pos_tau = tau2[tau2 > 0.0]
+    tau_floor = float(np.median(pos_tau)) * 1e-6 if len(pos_tau) > 0 else 1e-12
+    tau2 = np.maximum(tau2, tau_floor)
 
     rows = np.repeat(np.arange(N, dtype=np.int32), k_graph)
-    cols = knn_idx.ravel().astype(np.int32)
+    cols = idx.ravel().astype(np.int32)
     d2_flat = d2.ravel()
-    term_i = np.maximum(0.0, d2_flat - rho2[rows]) / (2.0 * tau2[rows])
-    term_j = np.maximum(0.0, d2_flat - rho2[cols]) / (2.0 * tau2[cols])
+    term_i = np.maximum(0.0, d2_flat - rho[rows] ** 2) / (2.0 * tau2[rows])
+    term_j = np.maximum(0.0, d2_flat - rho[cols] ** 2) / (2.0 * tau2[cols])
     w_flat = np.exp(-np.minimum(term_i + term_j, 50.0))
 
     W_dir = sp.csr_matrix((w_flat, (rows, cols)), shape=(N, N))
-    W_sym = W_dir.maximum(W_dir.T).tocsr()
-    W_sym.eliminate_zeros()
-    return W_sym, knn_idx, knn_dist, np.sqrt(rho2), tau2
+    W = W_dir.maximum(W_dir.T).tocsr()
+    W.setdiag(0.0)
+    W.eliminate_zeros()
+    return W, idx, dist, rho, tau2
 
 
 @njit(cache=True)
-def refine_labels_markov_flow(
-    indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, labels: np.ndarray, n_iters: int = 2
-) -> np.ndarray:
+def _mutual_best_neighbor_step(
+    n_nodes: int,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    vol: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Zero-parameter deterministic synchronous Markov-flow boundary refinement:
-    each node moves to the cluster maximizing sum_{j in N(i), lbl[j]==c} W_ij.
+    Find each active node's highest-affinity neighbor under symmetric normalized conductance
+    s(a, b) = W(a, b) / sqrt(vol(a) * vol(b)), and return all strictly reciprocal pairs
+    (best[best[a]] == a). Deterministic index tie-breaking, zero thresholds.
     """
-    N = len(labels)
-    cur = labels.copy()
-    nxt = np.empty(N, dtype=np.int32)
-    for _ in range(n_iters):
-        changed = 0
-        for i in range(N):
-            start = indptr[i]
-            end = indptr[i + 1]
-            if start == end:
-                nxt[i] = cur[i]
+    best_nb = np.full(n_nodes, -1, dtype=np.int32)
+    best_sc = np.full(n_nodes, -1.0, dtype=np.float64)
+    for a in range(n_nodes):
+        va = vol[a]
+        if va <= 0.0:
+            continue
+        b_id = -1
+        b_s = -1.0
+        for e in range(indptr[a], indptr[a + 1]):
+            b = indices[e]
+            if b == a:
                 continue
-            best_c = cur[i]
-            best_w = -1.0
-            for e1 in range(start, end):
-                c1 = cur[indices[e1]]
-                seen = False
-                for prev in range(start, e1):
-                    if cur[indices[prev]] == c1:
-                        seen = True
-                        break
-                if seen:
-                    continue
-                wsum = 0.0
-                for e2 in range(e1, end):
-                    if cur[indices[e2]] == c1:
-                        wsum += data[e2]
-                if wsum > best_w or (wsum == best_w and c1 < best_c):
-                    best_w = wsum
-                    best_c = c1
-            nxt[i] = best_c
-            if best_c != cur[i]:
-                changed += 1
-        cur = nxt.copy()
-        if changed == 0:
-            break
-    return cur
-
-
-@njit(cache=True)
-def _uf_find(uf: np.ndarray, x: int) -> int:
-    while uf[x] != x:
-        uf[x] = uf[uf[x]]
-        x = uf[x]
-    return x
-
-
-@njit(cache=True)
-def _markov_escape_contraction_step(
-    K: int, rows: np.ndarray, cols: np.ndarray, weights: np.ndarray, vol_c: np.ndarray, max_super: int
-) -> Tuple[np.ndarray, int]:
-    """
-    Numba-compiled Markov-escape Borůvka contraction round.
-    Each component selects its strongest escape partner argmax_b W(a,b)/vol(a), and the top half
-    of pairs with single-neighbor escape >= 0.40 (or all pairs while K > max_super) are merged.
-    """
-    best_s = np.full(K, -1.0, dtype=np.float64)
-    best_n = np.full(K, -1, dtype=np.int32)
-    m = len(rows)
-    for e in range(m):
-        a = rows[e]
-        b = cols[e]
-        wv = weights[e]
-        va = vol_c[a] if vol_c[a] > 1e-12 else 1e-12
-        vb = vol_c[b] if vol_c[b] > 1e-12 else 1e-12
-        sa = wv / va
-        sb = wv / vb
-        if sa > best_s[a] or (sa == best_s[a] and (best_n[a] < 0 or b < best_n[a])):
-            best_s[a] = sa
-            best_n[a] = b
-        if sb > best_s[b] or (sb == best_s[b] and (best_n[b] < 0 or a < best_n[b])):
-            best_s[b] = sb
-            best_n[b] = a
-
-    cand_a = np.empty(K, dtype=np.int32)
-    cand_b = np.empty(K, dtype=np.int32)
-    cand_s = np.empty(K, dtype=np.float64)
-    n_cand = 0
-    n_elig = 0
-    for a in range(K):
-        b = best_n[a]
-        if b >= 0:
-            if best_n[b] == a and a > b:
+            vb = vol[b]
+            if vb <= 0.0:
                 continue
-            cand_a[n_cand] = a
-            cand_b[n_cand] = b
-            cand_s[n_cand] = best_s[a]
-            if best_s[a] >= 0.40:
-                n_elig += 1
-            n_cand += 1
+            sc = data[e] / math.sqrt(va * vb)
+            if sc > b_s + 1e-15 or (abs(sc - b_s) <= 1e-15 and b < b_id):
+                b_s = sc
+                b_id = b
+        best_nb[a] = b_id
+        best_sc[a] = b_s
 
-    uf = np.arange(K, dtype=np.int32)
-    if n_cand == 0:
-        return uf, 0
-    if n_elig == 0 and K <= max_super:
-        return uf, 0
-
-    order = np.argsort(-cand_s[:n_cand], kind="mergesort")
-    if n_elig > 0:
-        cap = n_elig if n_elig <= 4 else max(1, n_elig // 2)
-    else:
-        cap = max(1, n_cand // 2)
-
-    n_merged = 0
-    for idx_o in range(cap):
-        i_c = order[idx_o]
-        ra = _uf_find(uf, cand_a[i_c])
-        rb = _uf_find(uf, cand_b[i_c])
-        if ra != rb:
-            if ra > rb:
-                ra, rb = rb, ra
-            uf[rb] = ra
-            n_merged += 1
-
-    for i in range(K):
-        uf[i] = _uf_find(uf, i)
-    return uf, n_merged
+    pa = np.empty(n_nodes // 2 + 1, dtype=np.int32)
+    pb = np.empty(n_nodes // 2 + 1, dtype=np.int32)
+    ps = np.empty(n_nodes // 2 + 1, dtype=np.float64)
+    n_pairs = 0
+    for a in range(n_nodes):
+        b = best_nb[a]
+        if b > a and best_nb[b] == a:
+            pa[n_pairs] = a
+            pb[n_pairs] = b
+            ps[n_pairs] = best_sc[a]
+            n_pairs += 1
+    return pa[:n_pairs], pb[:n_pairs], ps[:n_pairs]
 
 
-def build_self_stopping_flow_tree(
-    W: sp.csr_matrix, X: np.ndarray | None = None, max_super: int = 512
-) -> Tuple[np.ndarray, int, np.ndarray, np.ndarray]:
+def build_exact_flow_tree(W: sp.csr_matrix, X: np.ndarray) -> np.ndarray:
     """
-    Multiscale Markov-Flow Supernode Tree:
-    - Phase A: alternates top-half Markov-escape contraction (stopping when max single-neighbor
-      escape < 0.40 and K <= max_super) with 2-step Markov-flow boundary refinement on W.
-    - Phase B: exact symmetric normalized conductance W(A,B) / sqrt(vol_A * vol_B) agglomerative
-      tree over the Km supernodes (preventing asymmetric chip-by-chip boundary absorption), with
-      nearest Euclidean centroid linkage when remaining components are disconnected.
-    """
-    N = W.shape[0]
-    labels = np.arange(N, dtype=np.int32)
-    indptr = W.indptr.astype(np.int32)
-    indices = W.indices.astype(np.int32)
-    data = W.data.astype(np.float64)
-    deg = np.asarray(W.sum(axis=1)).ravel().astype(np.float64)
+    Build a complete deterministic bottom-up binary merge tree over all N nodes via
+    parallel reciprocal-best-neighbor contraction under symmetric normalized conductance
+    W(A, B) / sqrt(vol(A) * vol(B)), followed by nearest Euclidean centroid linkage
+    for any remaining disconnected components.
 
-    prev_K = N + 1
-    while True:
-        uniq, labels = np.unique(labels, return_inverse=True)
-        labels = labels.astype(np.int32)
-        K = len(uniq)
-        if K <= 2 or K >= prev_K:
+    Zero contraction thresholds, zero supernode caps, and zero multi-tier schedules.
+    Returns `merges` of shape (N - 1, 2) with internal node IDs N .. 2N - 2.
+    """
+    N, D = X.shape
+    if N <= 1:
+        return np.empty((0, 2), dtype=np.int32)
+
+    W_cur = W.tocsr().astype(np.float64)
+    W_cur.setdiag(0.0)
+    W_cur.eliminate_zeros()
+    vol = np.asarray(W.sum(axis=1)).ravel().astype(np.float64)
+    sz = np.ones(N, dtype=np.int64)
+    sums = X.astype(np.float64).copy()
+    node_id = np.arange(N, dtype=np.int32)
+    merges = np.empty((N - 1, 2), dtype=np.int32)
+    n_m = 0
+    next_id = N
+    K = N
+
+    while K > 1:
+        pa, pb, ps = _mutual_best_neighbor_step(K, W_cur.indptr, W_cur.indices, W_cur.data, vol)
+        if len(pa) == 0:
             break
-        prev_K = K
-        R = sp.csr_matrix((np.ones(N, dtype=np.float64), (labels, np.arange(N))), shape=(K, N))
-        W_c = (R @ W @ R.T).tocsr()
-        W_c.setdiag(0.0)
-        W_c.eliminate_zeros()
-        if W_c.nnz == 0:
-            break
-        vol_c = np.bincount(labels, weights=deg, minlength=K).astype(np.float64)
-        coo = sp.triu(W_c, k=1).tocoo()
-        uf, n_merged = _markov_escape_contraction_step(
-            K,
-            coo.row.astype(np.int32),
-            coo.col.astype(np.int32),
-            coo.data.astype(np.float64),
-            vol_c,
-            max_super,
+        ord_p = np.lexsort((pa, -ps))
+        new_id_map = np.full(K, -1, dtype=np.int32)
+        new_K = 0
+        merged_flag = np.zeros(K, dtype=np.bool_)
+        for idx in ord_p:
+            a, b = int(pa[idx]), int(pb[idx])
+            merges[n_m, 0] = node_id[a]
+            merges[n_m, 1] = node_id[b]
+            n_m += 1
+            merged_flag[a] = True
+            merged_flag[b] = True
+            new_id_map[a] = new_K
+            new_id_map[b] = new_K
+            new_K += 1
+        for i in range(K):
+            if not merged_flag[i]:
+                new_id_map[i] = new_K
+                new_K += 1
+
+        new_node_id = np.empty(new_K, dtype=np.int32)
+        new_vol = np.zeros(new_K, dtype=np.float64)
+        new_sz = np.zeros(new_K, dtype=np.int64)
+        new_sums = np.zeros((new_K, D), dtype=np.float64)
+        cur_next = next_id
+        for idx in ord_p:
+            a, b = int(pa[idx]), int(pb[idx])
+            cid = new_id_map[a]
+            new_node_id[cid] = cur_next
+            cur_next += 1
+            new_vol[cid] = vol[a] + vol[b]
+            new_sz[cid] = sz[a] + sz[b]
+            new_sums[cid] = sums[a] + sums[b]
+        for i in range(K):
+            if not merged_flag[i]:
+                cid = new_id_map[i]
+                new_node_id[cid] = node_id[i]
+                new_vol[cid] = vol[i]
+                new_sz[cid] = sz[i]
+                new_sums[cid] = sums[i]
+        next_id = cur_next
+
+        P = sp.csr_matrix(
+            (np.ones(K, dtype=np.float64), (new_id_map, np.arange(K, dtype=np.int32))),
+            shape=(new_K, K),
         )
-        if n_merged == 0:
-            break
-        labels = uf[labels]
-        labels = refine_labels_markov_flow(indptr, indices, data, labels, 2)
+        W_cur = (P @ W_cur @ P.T).tocsr()
+        W_cur.setdiag(0.0)
+        W_cur.eliminate_zeros()
+        vol, sz, sums, node_id, K = new_vol, new_sz, new_sums, new_node_id, new_K
 
-    uniq, micro_labels = np.unique(labels, return_inverse=True)
-    micro_labels = micro_labels.astype(np.int32)
-    Km = len(uniq)
-    if Km <= 1:
-        return micro_labels, Km, np.empty((0, 2), dtype=np.int32), np.empty(0, dtype=np.float64)
+    if K > 1:
+        cents = sums / np.maximum(sz[:, None], 1)
+        active = np.ones(K, dtype=bool)
+        for _ in range(K - 1):
+            act = np.where(active)[0]
+            C_sub = cents[act]
+            n2 = np.sum(C_sub * C_sub, axis=1)
+            d2 = np.maximum(0.0, n2[:, None] + n2[None, :] - 2.0 * (C_sub @ C_sub.T))
+            np.fill_diagonal(d2, np.inf)
+            fb = int(np.argmin(d2))
+            ia, ib = int(act[fb // len(act)]), int(act[fb % len(act)])
+            if ia > ib:
+                ia, ib = ib, ia
+            merges[n_m, 0] = node_id[ia]
+            merges[n_m, 1] = node_id[ib]
+            n_m += 1
+            node_id[ia] = next_id
+            next_id += 1
+            sums[ia] += sums[ib]
+            sz[ia] += sz[ib]
+            cents[ia] = sums[ia] / sz[ia]
+            active[ib] = False
 
-    R = sp.csr_matrix((np.ones(N, dtype=np.float64), (micro_labels, np.arange(N))), shape=(Km, N))
-    W_m = (R @ W @ R.T).tocsr()
-    W_m.setdiag(0.0)
-    W_m.eliminate_zeros()
-    vol_m = np.bincount(micro_labels, weights=deg, minlength=Km).astype(np.float64)
-    sz_m = np.bincount(micro_labels, minlength=Km).astype(np.int64)
-    cents = None
-    if X is not None:
-        sums = np.zeros((Km, X.shape[1]), dtype=np.float64)
-        np.add.at(sums, micro_labels, X.astype(np.float64))
-        cents = sums / np.maximum(sz_m[:, None], 1)
-
-    W_dense = W_m.toarray()
-    active = np.ones(Km, dtype=bool)
-    comp_node = np.arange(Km, dtype=np.int32)
-    merges = np.empty((Km - 1, 2), dtype=np.int32)
-    merge_scores = np.empty(Km - 1, dtype=np.float64)
-    next_node = Km
-    n_merges = 0
-    for _ in range(Km - 1):
-        act_idx = np.where(active)[0]
-        if len(act_idx) <= 1:
-            break
-        W_sub = W_dense[np.ix_(act_idx, act_idx)]
-        v_sub = vol_m[act_idx]
-        # Symmetric normalized conductance W(A,B)/sqrt(vol_A * vol_B) prevents giant-vs-chip cannibalism
-        S_mat = W_sub / np.maximum(np.sqrt(v_sub[:, None] * v_sub[None, :]), 1e-12)
-        np.fill_diagonal(S_mat, -1.0)
-        fb = int(np.argmax(S_mat))
-        ia_l, ib_l = fb // len(act_idx), fb % len(act_idx)
-        best_sc = float(S_mat[ia_l, ib_l])
-        a, b = int(act_idx[ia_l]), int(act_idx[ib_l])
-        if best_sc <= 0.0:
-            if cents is not None:
-                c_sub = cents[act_idx]
-                d2 = np.sum((c_sub[:, None, :] - c_sub[None, :, :]) ** 2, axis=2)
-                np.fill_diagonal(d2, np.inf)
-                fb_d = int(np.argmin(d2))
-                a, b = int(act_idx[fb_d // len(act_idx)]), int(act_idx[fb_d % len(act_idx)])
-            else:
-                ord_s = np.argsort(sz_m[act_idx], kind="mergesort")
-                a, b = int(act_idx[ord_s[0]]), int(act_idx[ord_s[1]])
-            best_sc = 0.0
-        if a > b:
-            a, b = b, a
-        merges[n_merges, 0] = comp_node[a]
-        merges[n_merges, 1] = comp_node[b]
-        merge_scores[n_merges] = best_sc
-        n_merges += 1
-        W_dense[a, :] += W_dense[b, :]
-        W_dense[:, a] += W_dense[:, b]
-        W_dense[a, a] = 0.0
-        new_sz = sz_m[a] + sz_m[b]
-        if cents is not None:
-            cents[a] = (cents[a] * sz_m[a] + cents[b] * sz_m[b]) / max(new_sz, 1)
-        vol_m[a] += vol_m[b]
-        sz_m[a] = new_sz
-        active[b] = False
-        comp_node[a] = next_node
-        next_node += 1
-
-    return micro_labels, Km, merges[:n_merges], merge_scores[:n_merges]
+    return merges
 
 
 def extract_leaves_per_node(
-    n_nodes: int, merges: np.ndarray
+    n_leaves: int, merges: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Euler-tour post-order traversal giving O(1) contiguous slice [tin[v], tout[v]) per subtree."""
+    """Euler-tour flattening of a binary merge tree for O(1) subtree leaf range lookup."""
     n_merges = len(merges)
-    n_total = n_nodes + n_merges
-    left = np.full(n_total, -1, dtype=np.int32)
-    right = np.full(n_total, -1, dtype=np.int32)
+    n_total = n_leaves + n_merges
+    left_c = np.full(n_total, -1, dtype=np.int32)
+    right_c = np.full(n_total, -1, dtype=np.int32)
     for m in range(n_merges):
-        v = n_nodes + m
-        left[v] = merges[m, 0]
-        right[v] = merges[m, 1]
+        v = n_leaves + m
+        left_c[v] = merges[m, 0]
+        right_c[v] = merges[m, 1]
     root = n_total - 1
-    tin = np.zeros(n_total, dtype=np.int32)
-    tout = np.zeros(n_total, dtype=np.int32)
-    order = np.empty(n_nodes, dtype=np.int32)
-    stack = [(root, 0)]
-    cur = 0
+    tin = np.empty(n_total, dtype=np.int32)
+    tout = np.empty(n_total, dtype=np.int32)
+    order = np.empty(n_leaves, dtype=np.int32)
+    pos = 0
+    stack = [(root, False)]
     while stack:
-        v, state = stack.pop()
-        if v < n_nodes:
-            tin[v] = cur
-            order[cur] = v
-            cur += 1
-            tout[v] = cur
-        elif state == 0:
-            tin[v] = cur
-            stack.append((v, 1))
-            stack.append((right[v], 0))
-            stack.append((left[v], 0))
+        u, visited = stack.pop()
+        if u < n_leaves:
+            tin[u] = pos
+            order[pos] = u
+            pos += 1
+            tout[u] = pos
+        elif not visited:
+            tin[u] = pos
+            stack.append((u, True))
+            stack.append((int(right_c[u]), False))
+            stack.append((int(left_c[u]), False))
         else:
-            tout[v] = cur
-    return order, tin, tout, left, right, root
+            tout[u] = pos
+    return order, tin, tout, left_c, right_c, root

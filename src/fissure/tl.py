@@ -86,7 +86,7 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
         raise ValueError("`ref` must be a fitted Fissure instance or an AnnData fitted with fissure.tl.fissure.")
     meta = ref.uns[key_ref]
     model = Fissure(device=device)
-    model._resolved_device = resolve_device(device)
+    model._device_resolved_ = resolve_device(device)
     model.n_clusters_ = int(meta["n_clusters"])
     model.linkage_ = np.asarray(meta["linkage"], dtype=np.float64)
     model.stats_ = {str(k): int(v) for k, v in meta["stats"].items()}

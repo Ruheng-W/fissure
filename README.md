@@ -1,167 +1,154 @@
-# FISSURE (v0.3.0)
+# FISSURE (v0.4.0)
 
-[![Paper PDF (v0.1.0 preprint)](https://img.shields.io/badge/Paper-PDF_(v0.1.0)-b31b1b.svg)](https://github.com/openevidence/fissure/blob/main/paper/FISSURE.pdf)
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF%20(v0.1.0%20preprint)-b31b1b.svg)](paper/FISSURE.pdf)
 
 **Zero-Tuning Multiscale Statistical-Flow Hierarchical Clustering for Single-Cell and High-Dimensional Data**
 
-FISSURE is a first-principles replacement for Leiden and Louvain clustering. Instead of optimizing a flat modularity objective with an arbitrary, hand-tuned `resolution` scalar, FISSURE builds a deterministic multiscale hierarchy via Markov-flow contraction and certifies every cluster boundary on a held-out sample split using nonparametric multiscale valley inference and self-calibrated isoperimetric conductance.
+FISSURE is a zero-tuning-knob replacement for Leiden and Louvain clustering. Instead of optimizing a flat modularity objective with an arbitrary, hand-tuned `resolution` scalar, FISSURE constructs a complete deterministic bottom-up binary hierarchy via reciprocal-best-neighbor symmetric normalized conductance on a canonical local-shell affinity graph, and certifies every candidate cluster merge on a held-out sample split using one unified exact finite-sample 3-interval binomial unimodality test.
 
-### What's New in v0.3.0
-- **Streamlined Stage 2 (Marchenko–Pastur Spiked-PC Only):** Removed redundant Stage-2 graph-Fiedler sweep-cuts (deleting ~45 lines of ARPACK `eigsh` code and 4 internal constants, since Stage 1 already builds the full Markov-flow graph hierarchy on $W_1$). Eliminating Stage-2 graph double-dipping lifts **`heart_60k` ARI `0.081 -> 0.123`** (`+52%` relative gain, surpassing both v0.1.0 `0.084` and Leiden `0.081`), lifts **`immune_33k` (`0.353 -> 0.358`, NMI `0.653 -> 0.659`)**, and raises **`human_lung` ARI `0.386 -> 0.403`** (`K: 51 -> 42`, GPU `3.51 s -> 2.38 s`; tradeoff vs. v0.2.0: `human_lung` Rare F1 fell `0.103 -> 0.030` and NMI dipped `0.710 -> 0.701`).
-- **Bulk-$B$ Extreme-Value Scaling & Unified Stage-1/Stage-2 Key 2:** Replaced global dataset-size $\sqrt{2\ln N}$ in Key 2 with bulk $B$'s leading-order Gaussian maximum asymptote $\sqrt{2\ln n_{B,2}}$ (and $\sqrt{\ln n_{B,2}}$) and enabled the identical Key 2 certification inside Stage 2 MP checks — adding the **Dendritic-cell cluster (`31/37` cells, 1.4% of dataset)** alongside v0.2.0's Megakaryocytes (`15/15`, Rare F1 `0.938`), lifting `pbmc3k` from `K=5 -> 6` (`ARI 0.750 -> 0.763`, `NMI 0.794 -> 0.810`), and lifting **`immune_33k` Rare F1 `0.715 -> 0.749`** while holding **7/7** core + 1M nulls at `K=1` and **10/10** Cauchy `N=10k`.
-- **Online-Transfer Recovery & Timings:** `mnist_70k` online-transfer `predict()` test ARI recovered **`0.827 -> 0.902`** (`NMI 0.877 -> 0.911`, `0.9989` self-match, still below v0.1.0's `0.959`; `hydra_22k` online test ARI shifted `0.575 -> 0.511`, above v0.1.0's `0.480`). Single-run GPU timings improved on `multiscale_imbalanced_40k` (`2.15 s -> 1.43 s`), `hierarchical_tree_30k` (`1.74 s -> 1.01 s`), `heart_60k` (`5.33 s -> 4.60 s`), `fmnist_70k` (`7.40 s -> 4.22 s`), `human_lung` (`3.51 s -> 2.38 s`), and `atlas_1M` (`8.22 s -> 7.79 s`, `3/3` bit-identical), while shared-host variance showed slower single runs on `hydra_22k` (`2.78 s -> 3.85 s`) and `atlas_10M` (`45.25 s -> 56.13 s`).
-
----
-
-## Why Replace Leiden & Louvain?
-
-1. **Resolution Limit vs. Over-Splitting:** Modularity (`leidenalg` / `igraph` / Louvain) compares local edge density against a global $k_i k_j / (2m)$ null. At default resolution (`1.0`), resolving rare 0.05%–0.5% populations shatters large homogeneous clusters (`ARI = 0.006`), while lower resolutions merge rare populations.
-2. **Null Calibration ($K = 1$ on Noise & Smooth Continua):** Because a $k$-NN graph on any smooth manifold or unimodal cloud is spatially localized, modularity-based methods (Leiden, Louvain, PhenoGraph) consistently hallucinate 7–53 fake clusters on pure Gaussian noise, heavy-tailed clouds, and continuous manifolds. HDBSCAN leaves 8–100% of points unassigned as `-1` noise on the same nulls.
-3. **True Multi-Scale Hierarchy:** Biology is organized hierarchically (broad lineages $\to$ cell types $\to$ fine states), not as a single flat partition.
-4. **Exact Determinism, Row-Order Invariance & Online Transfer:** FISSURE produces bit-for-bit identical labels across repeated runs and random row permutations (`ARI = 1.0000`), exposes a SciPy-compatible hierarchy `linkage_` with exact `cut(k)`, and transfers labels online to unseen cells via `predict(X_new)` without mutating fitted reference labels.
+### What's New in v0.4.0 (Full Architectural De-Creep & Canonicalization)
+- **One unified, size-invariant, fallback-free statistical certification law (`src/fissure/_core.py`, `_stats.py`):** Removed the entire v0.1–v0.3 multi-tier decision wrapper—no collar size/conductance switches (`> k_g^2`, `phi >= 0.001`, `2-hop <= 6*k_g^2`), no `20%` concentric veto, no `[20, 3000]` arc-length size window, no separate rare-cluster rescue path (`Key 2` & 12 hand-assembled null balls), no Dümbgen–Walther Monte Carlo lookup table or `m <= 44` cliff, no `ranked[:3]` pair cap or early exit, no `N < 16` hard abstention, and no `D >= 3` Stage-2 dimension hole. Every candidate merge of every size and dimension is certified on a spatially independent SplitMix32 50/50 split by one exact finite-sample $S_1$-frozen 3-interval binomial valley test along both the closed-form Schäfer–Strimmer Fisher axis (with exact Woodbury $O(n^2 D + n^3)$ dual solve when $n < D$, cutting `150 × 10,000` runtime from `54.5 s` to `0.30 s`) and the fallback-free symmetric quartile central-tube Fiedler polyline arc-length coordinate ($r_{\text{thr}} = \max(q_{0.25}(r_A), q_{0.25}(r_B))$, exact analytically deflated `eigsh`, `tol=1e-6`).
+- **Fixes community Issues #1 & #2 and exact threshold-free flow tree (`src/fissure/_graph.py`, `_stats.py`):** Analytical orthogonal deflation of the trivial eigenvector $u_1 = \sqrt{\deg}/\|\sqrt{\deg}\|$ prevents ARPACK from skipping $\lambda_1 = 0$ on SciPy $\ge 1.15$ (Issue #2), and removing the seam collar and span-inflation step recovers `50/50` (`100%`) of bridged 10D bimodal mixtures across distances `6–14` with `20%–30%` uniform bridges (Issue #1). Replacing the `>= 0.40` / `max_super=512` contraction ladder with an exact reciprocal-best-neighbor binary hierarchy eliminates Stage 2 while achieving **`1.0000` exact GPU/CPU parity on all 18 of 18 benchmarks**.
+- **Calibration, single-cell atlas highs, and online transfer:** On the published `benchmarks/run_benchmarks.py` 50D/3D curved-null generators, FISSURE v0.4.0 achieves **`11/12`** (`23/24` fresh) on 3D Swiss Roll (`15k`) and **`12/12`** (`24/24` fresh) on Smooth Trajectory (`10k`), alongside **`20/20`** on 5D Cauchy (`2k`), **`10/10`** on 5D Cauchy (`10k`), **`20/20`** on 2D Banana (`3k`), **`8/8`** on extended skewed/discrete/heavy-tail nulls, and **`10/10`** bimodal power across 2D (`8σ`), 3D (`8σ`), 10D (`8σ`), and 50D (`5σ`). On real scRNA-seq, `human_pancreas` reached ARI **`0.392`** and `human_lung` reached ARI **`0.419`** (`NMI 0.711`), both improving over v0.1–v0.3, while online `mnist_70k` transfer rose to **`0.927`** (`NMI 0.928`).
+- **Transparent benchmark tradeoffs from removing heuristics:** Removing the bespoke rare-cluster rescue path and multi-tier collar switches honestly reduced recall on `< 0.2%` extreme-minority populations (`rare_extreme_50k` keeps `100%` of the 50k giant intact at `K = 1` instead of separating the five `0.05%–0.2%` groups; `multiscale_imbalanced_40k` `K=26 -> 23`, leaf ARI `0.997`, rF1 `0.761`; `atlas_10M` recovers `19/20` classes at `ARI 0.9994`; `pbmc3k` returns `K = 2`, ARI `0.355`, rF1 `0.938 -> 0.043`; `immune_33k` rF1 `0.749 -> 0.402`; `human_pancreas` rF1 `0.425 -> 0.044`), lowered ARI on `mnist_70k` (`0.869 -> 0.798`), `fmnist_70k` (`0.492 -> 0.419`), `hydra_22k` (`0.611 -> 0.354`), `immune_33k` (`0.358 -> 0.340`), `heart_60k` (`0.123 -> 0.106`), and `paul15` (`0.236 -> 0.134`), reduced multi-seed pass rate on the published 50D curved saddle sheet (`8/12` on seeds `100..111`, `12/24` fresh vs v0.3.0's `12/12`), splits closed 1D loops (`Ring S^1` `0/5`), and increased single-run GPU times on 30k–70k datasets (~`1.5×–4.9×` due to exact `tol=1e-6` deflated Fiedler solves across all candidate merges).
 
 ---
 
-## Method Overview
+## Why FISSURE?
 
-FISSURE requires **zero `resolution` parameter**, **zero `min_cluster_size`**, and **zero pointwise density or intrinsic-dimension estimation**:
+Standard graph clustering methods suffer from four structural pathologies:
+1. **Unimodal hallucination:** Leiden, Louvain, and PhenoGraph all hallucinate `7–53` spurious clusters on unimodal Gaussian, Student-$t$, and smooth curved manifold nulls (and HDBSCAN drops up to `100%` of points as noise).
+2. **Resolution limit:** Flat modularity objectives shatter large homogeneous populations at default `resolution=1.0` (`rare_extreme_50k` giant split into `11` pieces, ARI `0.006`).
+3. **Seed & row-order dependence:** Randomized node-visit orders produce varying partitions across shuffles and runs.
+4. **No online transfer:** Clustering new cells requires re-running global graph clustering from scratch, shifting existing cluster assignments.
 
-1. **Input Centering, Canonical Row Ordering & Stratified 2-Fold Split ($S_1 \sqcup S_2$):** Centers `X` in `float64`, sorts rows deterministically along exact full-data principal coordinates (top 3 PCs), and partitions cells by alternating parity into $S_1$ and $S_2$.
-2. **Local-Shell Graph & Symmetric Markov-Flow Hierarchy (strictly on $S_1$):**
-   - Connectivity degree $k_{\text{graph}} = \max(6, \min(N-1, \lceil 2 \ln N \rceil))$ with dimensionless inner-half median local-shell affinity $a_{ij} = \exp\!\big(-\frac{\max(0, d_{ij}^2-\rho_i^2)}{2\tau_i^2} - \frac{\max(0, d_{ij}^2-\rho_j^2)}{2\tau_j^2}\big)$.
-   - Alternating top-half Markov-escape contraction (stopping once max single-neighbor escape $< 0.40$ and $K \le 512$) and 2-step synchronous Markov-flow boundary refinement, followed by an exact internal $S_1$ agglomerative tree using symmetric normalized conductance $W(A,B)/\sqrt{\operatorname{vol}(A)\operatorname{vol}(B)}$ (and nearest Euclidean centroid linkage when disconnected).
-3. **Unified Two-Key Held-Out Statistical Certification (on $S_2$):**
-   - **Key 1 — Subspace & Intrinsic Arc-Length Valley Conjunction:** Fits the closed-form scale-equivariant Schäfer–Strimmer (2005) shrunk-correlation Fisher discriminant $w^*$ strictly on $S_1$ (using a strictly $S_1$-frozen 2-hop seam collar within $6\,k_{\text{graph}}^2$ and 1-hop above whenever both sides exceed $k_{\text{graph}}^2$ and $\phi_1 \ge 0.001$, mapping $S_2$ strictly via frozen `s2_to_s1`). Applies a one-sided separation guard (`< 0.20` cross-median overlap) and evaluates the scale-invariant exact-interior dyadic Dümbgen–Walther (2008) multiscale valley test on $S_2$ against a Monte-Carlo-calibrated $\text{Uniform}[0,1]$ critical value with unit-slope $\sqrt{\log(1/\alpha)}$ tail under nominal FWER $\alpha = 1/(\ln N)^2$, in conjunction with a deterministic Fiedler-ordered smooth intrinsic arc-length coordinate.
-   - **Key 2 — Self-Calibrated Opposite-Tail & Cheeger Ball Null (Minority/Rare Populations):** For minority candidates ($n_{A,2} \ge 7, n_{B,2} \ge \max(4\,n_{A,2}, 10\,k_{\text{graph}})$, or strictly disconnected $n_{A,2} \ge 5$), normalizes separation against bulk $B$'s own empirical opposite-side tail quantile ($\text{sep}_B \ge \sqrt{2\ln n_{B,2}}$, $\text{sep}_{\text{sym}} \ge \sqrt{\ln n_{B,2}}$) and tests held-out escape conductance against $B$'s tail-anchored empirical Cheeger ball conductance profile ($\phi_A < \frac{1}{2}\min \Phi_B(|A|)$).
-4. **Spiked-PC Top-Down Refinement & Full-$N$ Harmonic Polish:** Runs deterministic graph-connected Marchenko–Pastur spiked-PC checks on surviving leaves using the identical two-key certification, followed by 3-step full-$N$ soft probability diffusion polish (dense for $K \le 512$, sparse CSR for arbitrary $K > 512$) and strictly monotone SciPy `linkage_` over the certified clusters (min-volume affinity with Ward-weighted centroid fallback for disconnected clades).
-5. **Online `predict(X_new)` & Deterministic Megascale Mode ($N > 150\text{k}$):** Online assignment maps unseen cells via frozen local-shell neighbors without mutating reference labels (99.89%–99.95% self-prediction agreement) and computes dimensionless OOD novelty scores. Above $N = 150\text{k}$, deterministic 3-pass `float64`-accumulated unweighted Voronoi micro-quantization ($M \le 65{,}536$ centroids) scales cleanly to 10M+ cells.
+FISSURE addresses all four using **zero user-facing clustering knobs**:
+- **Deterministic canonical ordering & shift invariance:** Centers inputs in `float64` (exact invariance to constant shifts up to $\ge 10^5$), canonically orders rows by exact full-data principal coordinates (`1.000000` determinism across repeated runs and random row permutations at a fixed hardware/thread configuration), and forms a deterministic, spatially independent SplitMix32 50/50 split $S_1 \sqcup S_2$.
+- **Exact mutual-best-neighbor flow hierarchy (strictly on $S_1$):** Builds a scale-free inner-half median local-shell affinity graph ($k_{\text{graph}} = \max(6, \lceil 2\ln N \rceil)$) and contracts strictly reciprocal best neighbors under symmetric normalized conductance $W(A, B)/\sqrt{\operatorname{vol}(A)\operatorname{vol}(B)}$ all the way to a complete binary tree (`N1 - 1` merges), linking disconnected components by nearest Euclidean centroid.
+- **One unified exact held-out valley certification (strictly on $S_2$):** For every candidate merge with both sides spanning at least half a neighborhood ball ($\max(4, \lfloor k_{\text{graph}}/2 \rfloor)$), fits the closed-form Schäfer–Strimmer (2005) Fisher discriminant $w^*$ and fallback-free symmetric quartile central-tube Fiedler polyline arc-length coordinate strictly on $S_1$, selects the optimal Laplace-buffered 3-interval valley $(a, b, c, d)$ on $S_1$, and certifies separation on held-out $S_2$ using the exact finite-sample distribution-free binomial unimodality p-value $\max(p_{\text{lin}}, p_{\text{arc}}) \le \alpha$.
+- **Full hierarchy, online `predict()`, and megascale scaling:** Emits a strictly monotone SciPy-compatible `linkage_` matrix (so `cut(k)` returns exactly `k` clusters matching `predict(X_new, n_clusters=k)` IDs), assigns unseen cells at `431k–534k cells/s` without mutating reference labels while scoring OOD novelty, and uses a documented memory/VRAM Voronoi coarsening path above `150,000` rows to scale cleanly to `10M` cells in `42.3 s` (`4.32 GB VRAM`).
 
 ---
 
 ## Constant & Implementation Audit
 
-FISSURE eliminates all dataset-tuned clustering knobs (`resolution`, `min_cluster_size`, kernel bandwidth, intrinsic-dimension estimators). Below we separate derived statistical/geometric rules from engineering guardrails:
+FISSURE exposes zero dataset-specific clustering tuning knobs. Every fixed numerical constant and computational guardrail in `src/fissure/` is documented transparently below:
 
-| Category | Quantity | Value / Rule | Rationale |
-|---|---|---|---|
-| **Statistical / Geometric** | Neighborhood degree $k_{\text{graph}}$ | $\max(6, \lceil 2\ln N \rceil)$ | $O(\ln N)$ random geometric graph connectivity scaling |
-| **Statistical / Geometric** | Shrinkage $\lambda^*$ | Closed-form Schäfer–Strimmer (2005) | MSE-optimal correlation shrinkage; coordinate-scale equivariant |
-| **Statistical / Geometric** | Valley critical quantile | 7-point MC $\text{Uniform}[0,1]$ $q_{99}(m)$ (+0.015/doubling above 4096) + $\sqrt{\log(1/\alpha)}$ tail | Dümbgen–Walther minimum-flank tail law; nominal FWER $\alpha = 1/(\ln N)^2$ (50/50 Stage 1/2, floor $M \ge N_1/k_{\text{graph}}$, Stage-2 divisor $12\,|Q|$) |
-| **Statistical / Geometric** | Marchenko–Pastur spike edge | $(1 + \sqrt{D/n})^2 \hat{\sigma}_{\text{med}}^2$ | Random-matrix bulk upper edge (scans up to top 4 spikes; sole Stage-2 proposal generator) |
-| **Statistical / Geometric** | Rare tail-calibrated separation | $\text{sep}_B \ge \sqrt{2\ln n_{B,2}},\; \text{sep}_{\text{sym}} \ge \sqrt{\ln n_{B,2}}$; $p_{\text{tail}} = \min(0.01, \max(3/n_B, 10^{-4}))$, $q_{10}(A)$ | Bulk $B$'s leading-order Gaussian maximum asymptote (uncontrolled by $\alpha$) scaled by its empirical opposite-tail quantile |
-| **Statistical / Geometric** | Rare Cheeger conductance factor | $\phi_A < \frac{1}{2} \min \Phi_B(|A|)$ ($12$ tail/endpoint/degree balls, power-of-2 size cache) | Exact 1D continuum endpoint Cheeger factor ($1/2$) |
-| **Guardrails / Compute** | Phase A contraction stop | Max single-neighbor escape $< 0.40$ & $K \le 512$ | Keeps metastable rare basins intact while bounding exact Phase B to $O(512^2)$ |
-| **Guardrails / Compute** | Adaptive seam collar & guards | $\min(n_{A,1}, n_{B,1}) > k_{\text{graph}}^2$, $\phi_1 \ge 0.001$; 2-hop if $\le 6\,k_{\text{graph}}^2$, else 1-hop; enclosing overlap $< 0.20$; strided Fisher subsample ($< 1024$ rows); top-3 multi-cluster pairs | Preserves mid-sized biological cores while keeping large curved manifolds locally flat and rejecting core-vs-annulus cuts |
-| **Guardrails / Compute** | Arc-length conjunction | Side size $\ge 20$, total $\le 3000$, $K \in [3, 13]$ knots, $k_{\text{interp}} = 3$ | Bounds collar Fiedler `eigsh` cost (tol $10^{-4}$, maxiter 400) |
-| **Guardrails / Compute** | Key 2 sample floors | $n_{A,2} \ge 7,\; n_{B,2} \ge \max(4\,n_{A,2}, 10\,k_{\text{graph}})$ (or disconnected $n_{A,2} \ge 5$) | Ensures bulk $B$ has sufficient size to calibrate its own tail & ball null |
-| **Guardrails / Compute** | Stage 2 & polish | Leaf $n \ge 40$ ($D \ge 3$ for MP), $\text{lcc} \ge 0.75$, 3-step soft diffusion polish (dense/sparse, no $K$ cap), 3 canonical PCs | Prevents disconnected manifold chops without arbitrary split or cluster-count caps |
-| **Guardrails / Compute** | $k$-NN / Megascale switches | Exact GPU $\le 100\text{k}$ (IVF $n_{\text{probe}}=16$ above); CPU `cKDTree` $D \le 8$, exact $\le 75\text{k}$ (IVF $n_{\text{probe}}=28$ above); Voronoi $M \le 65{,}536$ at $N > 150\text{k}$ | Exact CPU/GPU parity up to 75k and sub-minute 10M GPU scaling |
+| Quantity | Formula / Value | Role & Justification |
+|---|---|---|
+| Neighborhood degree $k_{\text{graph}}$ | $\max(6, \min(N-1, \lceil 2\ln N \rceil))$ | Connectivity scaling for $k$-NN graphs (floored at 6 for small $N$) |
+| Local shell scale $\tau_i^2$ | Median of $d^2_{i,(r)} - \rho_i^2$ over inner half $r \in [2, \max(3, \lfloor k/2 \rfloor)]$ | Dimensionless local scale; relative floor `1e-6`; exponent clipped at `50.0` |
+| Canonical row ordering | Top $\min(3, D)$ full-data PCs (`eigh` $D \le 128$, `12` power steps $D > 128$) + $\|x_i\|_2^2$ tie-breaker | Exact permutation-invariant canonical sorting (`_graph.py`) |
+| 50/50 cross-fitting split | SplitMix32 bit-mix (`0x45D9F3B`) over canonical ranks | Deterministic, row-order-invariant, spatially independent split $S_1 \sqcup S_2$ |
+| Minimum certified cluster size | $\max(4, \lfloor k_{\text{graph}}/2 \rfloor)$ per fold (~12 points/side in $S_1$ for connected pairs under the 0.25 tube + 3 flank minimum) | A cluster must span at least half a neighborhood ball (and populate both tube flanks when connected) |
+| Family-wise level $\alpha$ | $(1 / (\ln N)^2) / M_{\text{cand}}$ | Decaying Bonferroni budget across all $M_{\text{cand}}$ candidate merges above `min_sz` |
+| $S_1$ valley search grid | 11 side quantiles (`0.001..0.999`) per side + 19 linear midpoint ticks, `+1` Laplace buffer, $\ge 3$ flank counts | Scale-invariant candidate boundary search strictly on $S_1$; exact `binom.cdf` on $S_2$ |
+| Fisher covariance shrinkage $\lambda^*$ | Exact closed-form Schäfer–Strimmer (2005) on $\le 1024$-stride subsample (`1e-6` relative variance floor; exact Woodbury dual when $n < D$) | Zero-constant covariance shrinkage; avoids $O(D^3)$ blowup on wide $n \ll D$ inputs |
+| Central-tube Fiedler arc-length | Dense `eigh` ($n \le 140$) / deflated Lanczos `eigsh` (`k=1, LA, tol=1e-6, maxiter=2000`); $K \in [3, 21]$ polyline knots (`min_seg = 1e-3*L/K`); symmetric quartile tube $r_{\text{thr}} = \max(q_{0.25}(r_A), q_{0.25}(r_B))$ | Runs identically on all connected pairs of any size with zero fallback branch; eliminates conformal stretching, endpoint clamping, and 2D sheet dumbbell artifacts |
+| Boundary polish & linkage | `3` soft Markov diffusion steps (`Pf @ Y`; dense $K \le 512$, sparse CSR $K > 512$); `1e-6` monotonicity step | Smooths hold-out boundaries and guarantees distinct heights for `cut(k)` |
+| Runtime/VRAM scaling switches | Exact CPU $k$-NN (`cKDTree` $D \le 8$; Numba exact $D > 8, N \le 75\text{k}$), CPU Voronoi-IVF (`n_probe=28`, $N > 75\text{k}$), GPU exact ($N \le 100\text{k}$), GPU IVF (`n_probe=16`, $100\text{k} < N \le 150\text{k}$), megascale Voronoi coarsening (`65,536` `float64`-accumulated centroids, `3` GPU / `2` CPU Lloyd passes, $N > 150\text{k}$) | Explicit runtime/VRAM scaling paths (not statistical tuning switches); `float64` reduction ensures empirical CUDA determinism |
 
 ---
 
-## Installation & Quickstart
+## Installation
 
 ```bash
-pip install fissure-cluster
-# Optional GPU acceleration (PyTorch CUDA) and AnnData support:
-pip install "fissure-cluster[gpu,anndata]"
+pip install fissure-cluster            # CPU (NumPy + SciPy + Numba)
+pip install "fissure-cluster[gpu]"     # + PyTorch CUDA acceleration
+pip install "fissure-cluster[anndata]" # + Scanpy / AnnData drop-in wrapper
 ```
 
+## Quick Start
+
+### NumPy / scikit-learn API
 ```python
 from fissure import Fissure
 
-model = Fissure(device="auto").fit(X)     # X: (N, D) array (e.g., PCA coordinates)
-labels = model.labels_                   # Zero-parameter canonical flat partition
-coarse = model.cut(n_clusters=5)         # Exact 5-cluster cut from model.linkage_
+# 1. Zero-tuning clustering (auto-detects CUDA GPU if available)
+model = Fissure().fit(X)              # X: (N, D) float32/float64 array
+labels = model.labels_                # Certified leaf clusters (0 .. K-1)
+coarse = model.cut(n_clusters=5)      # Exact 5-cluster cut of linkage_
 
+# 2. Online transfer to unseen points (reference labels unchanged)
 probs, novelty = model.predict_proba(X_new)
-pred = model.predict(X_new)              # Online transfer (coarse IDs match cut(k)!)
+pred_labels = model.predict(X_new)
+pred_coarse = model.predict(X_new, n_clusters=5)
 ```
 
-### Drop-In Scanpy / AnnData Wrapper (HDF5 / `write_h5ad`-Safe, Zero Hard Dependency)
-
+### Drop-in Scanpy / AnnData Replacement for `sc.tl.leiden`
 ```python
 import fissure
 
-fissure.tl.fissure(adata)                      # Writes adata.obs["fissure"] & HDF5-safe adata.uns["fissure"]
-adata.write_h5ad("clustered.h5ad")             # Round-trips cleanly with zero custom Python objects
-fissure.tl.predict(adata_query, adata)         # Writes labels, confidence, and novelty scores
+fissure.tl.fissure(adata)                      # Uses adata.obsm["X_pca"] automatically
+adata.write_h5ad("clustered.h5ad")             # Strictly HDF5-serializable metadata
+fissure.tl.predict(adata_query, adata)         # Works before or after write_h5ad / read_h5ad
 ```
 
 ---
 
-## Benchmark Summary
+## Benchmarks (Zero Resolution Tuning, Warmed H100 GPU & CPU)
 
-All timings below are warmed wall-clock measurements on an NVIDIA H100 80GB GPU and multi-core CPU against `leidenalg` (`RBConfigurationVertexPartition` across `res = 0.2, 0.5, 1.0, 2.0, 5.0`), `igraph` Louvain, `HDBSCAN` (`min_cluster_size=15`), and `PhenoGraph` (`k=30`). Raw verified JSON scorecards live in [`benchmarks/final_scorecard.json`](benchmarks/final_scorecard.json) and [`benchmarks/baselines_dev.json`](benchmarks/baselines_dev.json); [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) provides a companion standalone synthetic benchmark script (generating fresh draws of the 6 null families plus rare-population and imbalanced-hierarchy stress tests; the tables below report the locked benchmark matrices in `final_scorecard.json`) covering the 6 null families plus rare-population and imbalanced-hierarchy stress tests. All displayed figures and tables use half-up rounding (`ROUND_HALF_UP`).
+All benchmark numbers below are read verbatim from [`benchmarks/final_scorecard.json`](benchmarks/final_scorecard.json) and [`benchmarks/baselines_dev.json`](benchmarks/baselines_dev.json) using uniform half-up rounding (`ROUND_HALF_UP`). All timings are warmed wall-clock measurements (metric columns show GPU metrics, which match CPU with `1.0000` ARI parity on all 18 datasets, paired with `(GPU time / CPU time)`). [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) provides a standalone companion script covering the 6 synthetic null distributions, a synthetic rare-population stress test, and a 35k-point synthetic multiscale hierarchy test.
 
-![Null Calibration and Resolution Limit](figures/fig1_null_and_resolution_limit.png)
+![Null calibration and hierarchy/scaling benchmarks](figures/fig1_null_and_resolution_limit.png)
 
-### 1. Null Calibration (Truth $K = 1$, Zero Fake Clusters)
-
-| Null Benchmark | FISSURE v0.3.0 (GPU / CPU) | Leiden (`res=1.0`) | Louvain | PhenoGraph | HDBSCAN (`mcs=15`) |
+### 1. Null Calibration (Ground Truth $K = 1$)
+| Dataset ($N, D$) | **FISSURE v0.4.0** (GPU / CPU) | Leiden (`1.0`) | Louvain | PhenoGraph | HDBSCAN |
 |---|---:|---:|---:|---:|---:|
-| Isotropic 50D Gaussian (`10k`) | **1 (PASS, 0.33s / 2.22s)** | 36 | 33 | 16 | 0 (100% noise) |
-| Anisotropic Power-Law 50D (`10k`) | **1 (PASS, 0.31s / 1.56s)** | 10 | 8 | 9 | 0 (100% noise) |
-| Heavy-Tailed Student-$t_4$ (`10k`) | **1 (PASS, 0.33s / 1.71s)** | 9 | 9 | 7 | 0 (100% noise) |
-| Swiss Roll 3D (`15k`) | **1 (PASS, 0.71s / 0.75s)** | 53 | 52 | 37 | 2 (8% noise) |
-| Smooth 10-Harmonic Trajectory (`10k`) | **1 (PASS, 0.29s / 1.54s)** | 10 | 10 | 10 | 3 (97% noise) |
-| Curved 2D Uniform Sheet (`10k`) | **1 (PASS, 0.32s / 1.42s)** | 12 | 10 | 12 | 4 (97% noise) |
-| **1M-Cell 32D Gaussian (`1,000,000`)** | **1 (PASS, 8.21s GPU)** | — | — | — | — |
-| **Pass Rate (6 Core Nulls)** | **6 / 6 (100%)** | **0 / 6** | **0 / 6** | **0 / 6** | **0 / 6** |
+| Isotropic 50D Gaussian (`10k`) | **1 (0.71s / 1.55s)** | 36 | 33 | 16 | 0 (100% noise) |
+| Anisotropic Power-Law 50D (`10k`) | **1 (0.60s / 1.28s)** | 10 | 8 | 9 | 0 (100% noise) |
+| Heavy-Tailed Student-$t_4$ 50D (`10k`) | **1 (0.88s / 1.60s)** | 9 | 9 | 7 | 0 (100% noise) |
+| 3D Swiss Roll (`15k`) | **1 (0.65s / 0.69s; 11/12 / 23/24 pub)** | 53 | 52 | 37 | 2 (8% noise) |
+| Smooth 10-Harmonic Trajectory (`10k`) | **1 (0.66s / 1.35s; 12/12 / 24/24 pub)** | 10 | 10 | 10 | 3 (97% noise) |
+| Curved 2D Uniform Sheet (`10k`) | **1 (0.56s / 1.26s; 8/12 / 12/24 pub)** | 12 | 10 | 12 | 4 (97% noise) |
+| 1M-Cell 32D Gaussian (`1M`) | **1 (12.19s, 4.32 GB)** | — | — | — | — |
 
-*(Multi-seed adversarial null & power sweeps on locked `v0.3.0`: **7/8** 2D standard Gaussians at $N=20\text{k}$, **19/20** 5D Cauchy `df=1` at $N=2\text{k}$, **10/10** 5D Cauchy `df=1` at $N=10\text{k}$, **19/20** 2D banana-shaped Gaussians at $N=3\text{k}$, **5/5** 10D uniform rings $S^1$, **10/10** 10D 8$\sigma$ bimodal Gaussians, and **10/10** 50D 5$\sigma$ bimodal Gaussians.)*
+Multi-seed adversarial null and power sweeps (recorded in `final_scorecard.json`, curved nulls evaluated with the published `benchmarks/run_benchmarks.py` generator on seeds `100..111` and 24 fresh seeds `900..923`): 3D Swiss Roll `15k`: `11/12` (`23/24` fresh) `K=1`; Smooth Trajectory `10k`: `12/12` (`24/24` fresh) `K=1`; Curved Uniform Sheet `10k`: `8/12` (`12/24` fresh) `K=1`; 2D standard Gaussian `N=20k`: `7/8` `K=1`; 5D Cauchy `N=2k`: `20/20` `K=1`; 5D Cauchy `N=10k`: `10/10` `K=1`; 2D Banana `N=3k`: `20/20` `K=1`; 10D closed Ring `N=2k`: `0/5` `K=1` (see Limitation 2); 8 extended null families ($t_2, t_3$, Lognormal, Exponential, Gamma, Poisson, Laplace, Scale Mixture): `8/8` `K=1`; 2D $8\sigma$ bimodal `N=6k`: `10/10` `K=2`; 3D $8\sigma$ bimodal `N=12k`: `10/10` `K=2`; 10D $8\sigma$ bimodal `N=10k`: `10/10` `K=2`; 50D $5\sigma$ bimodal `N=10k`: `10/10` `K=2`.
 
-### 2. Resolution Limit & Multi-Scale Hierarchy Stress Tests
-
-| Benchmark | Metric | FISSURE v0.3.0 (GPU & CPU) | Leiden (`res=1.0`) | Leiden (`res=0.2` oracle) | Louvain | HDBSCAN |
+### 2. Resolution Limit & 3-Level Multiscale Hierarchy
+| Benchmark | Metric | **FISSURE v0.4.0** (GPU / CPU) | Leiden (`res=1.0`) | Leiden (`res=0.2`) | Louvain | HDBSCAN |
 |---|---|---:|---:|---:|---:|---:|
-| **`rare_extreme_50k`** (50k giant + five 0.05%–0.2% rare) | $K$ / ARI / Rare F1 / Giant Intact | **6 / 0.973 / 0.963 / 100%** | 11 / 0.006 / 0.939 / 24% | 6 / 0.990 / 0.986 / 100% | 13 / 0.004 / 0.968 / 17% | 2 / -0.001 / 0.113 / 71% (71% noise) |
-| **`multiscale_imbalanced_40k`** (200× imbal., 3 levels*) | Leaf / Mid / Super ARI | **1.000 / 1.000 / 1.000** | 1.000 / — / — | 1.000 / — / — | 1.000 / — / — | 1.000 / — / — |
-| **`hierarchical_tree_30k`** (3 $\to$ 12 $\to$ 60 tree*) | Leaf / Mid / Super ARI | **1.000 / 1.000 / 1.000** | 1.000 / — / — | 1.000 / — / — | 1.000 / — / — | 1.000 / — / — |
+| **`rare_extreme_50k`** (50k giant + five 0.05%–0.2% rare) | $K$ / ARI / Rare F1 / Giant Intact | K=1, ARI 0.000, rF1 0.002, **100%** (7.39s / 21.83s) | K=11, ARI 0.006, rF1 0.939, 24% | K=6, ARI 0.990, rF1 0.986, 100% | K=13, ARI 0.004 | K=2, ARI -0.001 (71% noise) |
+| **`multiscale_imbalanced_40k`** (200× imbalance, 3 levels) | Leaf / Mid / Super ARI | **0.997 / 1.000 / 1.000** (K=23, 3.11s / 12.87s) | 1.000 (flat) | 1.000 (flat) | 1.000 (flat) | 1.000 (0% noise) |
+| **`hierarchical_tree_30k`** (3 → 12 → 60 nested) | Leaf / Mid / Super ARI | **1.000 / 1.000 / 1.000** (K=60, 4.87s / 11.04s) | 1.000 (flat) | 1.000 (flat) | 1.000 (flat) | 1.000 (0% noise) |
 
-*\*Well-separated synthetic trees where all baselines also achieve 1.000 at the finest level; FISSURE additionally recovers exact 1.000 ARI at the true middle and coarse cuts via `model.cut(k)` without refitting. On the stored `rare_extreme_50k` benchmark instance, FISSURE v0.3.0 recovers all 5/5 rare populations (`K=6`, `ARI = 0.973`, `Rare F1 = 0.963`, giant 100% intact) identically on both GPU and CPU (`1.000` parity) with zero tuning, while default Leiden (`res=1.0`) shatters the giant (`ARI = 0.006`) and oracle-tuned Leiden (`res=0.2`) reaches `0.990 / 0.986`.*
+*Note on hierarchy & rare benchmarks:* On `rare_extreme_50k`, FISSURE v0.4.0's single unified binomial valley test keeps 100% of the 50k homogeneous giant unsplit (`K = 1`), whereas default Leiden (`res=1.0`) shatters it into 11 pieces (`ARI 0.006`); however, without v0.3.0's bespoke rare-cluster rescue path, v0.4.0 merges the five `< 0.2%` populations (`25–100` cells) into the giant (`ARI 0.000`), while oracle-tuned Leiden (`res=0.2`) achieves `K = 6, ARI 0.990`. Both synthetic hierarchy benchmarks have well-separated leaf blobs (`ARI 1.000` for baselines at the leaf level); mid and super ARI evaluate `model.cut(k)` at the known hierarchy level counts.
 
-### 3. Real High-Dimensional & Single-Cell Benchmarks
+### 3. Real High-Dimensional & Single-Cell Atlas Benchmarks
+*(Four single-cell sets—`pbmc3k`, `paul15`, `human_pancreas`, `human_lung`—were originally held out during v0.1.0 design and are retained here as fixed validation suites.)*
 
-*(The four datasets marked `v0.1.0 hold-out` were sealed during v0.1.0 development; `pbmc3k`, `paul15`, and `human_lung` were subsequently examined when diagnosing the v0.2.0 and v0.3.0 upgrades.)*
+![Real and single-cell benchmarks and runtime scaling](figures/fig2_benchmarks_and_blind_eval.png)
 
-![Real and Single-Cell Benchmarks](figures/fig2_benchmarks_and_blind_eval.png)
+| Dataset ($N$, True $K$) | **FISSURE v0.4.0** (GPU / CPU) | Leiden (`res=1.0`) | Leiden Sweep (`0.2–5.0`) ARI | Louvain | PhenoGraph | HDBSCAN |
+|---|---:|---:|---:|---:|---:|---:|
+| **MNIST** (70,000, 10) | K=11, ARI 0.798, NMI 0.858 (8.73s / 33.70s) | K=13, ARI 0.850, NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
+| **Fashion-MNIST** (70,000, 10) | K=11, ARI 0.419, NMI 0.596 (8.48s / 33.74s) | K=23, ARI 0.387, NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
+| **Human Immune** (33,506, 16) | K=23, ARI 0.340, NMI 0.615, rF1 0.402 (4.29s / 11.72s) | K=39, ARI 0.282, NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
+| **Human Heart** (60,668, 66) | K=30, ARI 0.106, NMI 0.563, rF1 0.205 (10.45s / 30.40s) | K=43, ARI 0.081, NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
+| **Hydra Atlas** (22,707, 38) | K=13, ARI 0.354, NMI 0.680, rF1 0.239 (3.19s / 6.66s) | K=37, ARI 0.611, NMI 0.823 (3.01s) | 0.367–0.617 | ARI 0.621 | ARI 0.611 (13.7s) | ARI 0.134 (52% noise) |
+| **Human Pancreas*** (16,382, 14) | K=22, ARI 0.392, NMI 0.645, rF1 0.044 (2.24s / 4.63s) | K=31, ARI 0.296, NMI 0.665 (3.17s) | 0.158–0.411 | ARI 0.316 | ARI 0.314 (9.4s) | ARI 0.111 (43% noise) |
+| **Human Lung*** (32,472, 17) | K=26, ARI 0.419, NMI 0.711, rF1 0.026 (4.04s / 11.16s) | K=41, ARI 0.427, NMI 0.734 (4.48s) | 0.224–0.484 | ARI 0.416 | ARI 0.387 (18.1s) | ARI 0.214 (40% noise) |
+| **PBMC 3k*** (2,638, 8) | K=2, ARI 0.355, NMI 0.516, rF1 0.043 (0.21s / 0.24s) | K=8, ARI 0.928, NMI 0.901, rF1 0.929 (0.36s) | 0.141–0.928 | ARI 0.914 | ARI 0.937 (3.3s) | ARI 0.000 (100% noise) |
+| **Paul15 Myeloid*** (2,730, 19) | K=2, ARI 0.134, NMI 0.344, rF1 0.018 (0.19s / 0.22s) | K=10, ARI 0.365, NMI 0.577 (0.39s) | 0.169–0.365 | ARI 0.335 | ARI 0.340 (4.3s) | ARI 0.238 (24% noise) |
 
-| Dataset ($N$, true $K$) | FISSURE v0.3.0 (0 params) | Leiden `res=1.0` | Leiden `0.2–5.0` ARI range | Louvain | PhenoGraph | HDBSCAN (`mcs=15`) |
-|---|---|---|---|---|---|---|
-| `mnist_70k` (70,000, 10) | K=13 · ARI 0.869 · NMI 0.890 (4.78s GPU / 43.90s CPU) | ARI 0.850 · NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
-| `fmnist_70k` (70,000, 10) | K=14 · ARI 0.492 · NMI 0.637 (4.22s GPU / 42.04s CPU) | ARI 0.387 · NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
-| `immune_33k` (33,506, 16) | K=45 · ARI 0.358 · NMI 0.659 · rF1 0.749 (2.54s GPU / 14.23s CPU) | ARI 0.282 · NMI 0.639 (5.01s) | 0.168–0.386 | ARI 0.298 | ARI 0.318 (18.5s) | ARI 0.269 (36% noise) |
-| `heart_60k` (60,668, 66) | K=37 · ARI 0.123 · NMI 0.576 · rF1 0.267 (4.60s GPU / 35.61s CPU) | ARI 0.081 · NMI 0.563 (8.31s) | 0.039–0.252 | ARI 0.082 | — | ARI 0.577 (28% noise) |
-| `hydra_22k` (22,707, 38) | K=28 · ARI 0.611 · NMI 0.818 · rF1 0.458 (3.85s GPU / 11.84s CPU) | ARI 0.611 · NMI 0.823 (3.01s) | 0.367–0.617 | ARI 0.621 | ARI 0.611 (13.7s) | ARI 0.134 (52% noise) |
-| `human_pancreas` *(v0.1.0 hold-out)* (16,382, 14) | K=27 · ARI 0.370 · NMI 0.683 · rF1 0.425 (1.33s GPU / 4.88s CPU) | ARI 0.296 · NMI 0.665 (3.17s) | 0.158–0.411 | ARI 0.316 | ARI 0.314 (9.4s) | ARI 0.111 (43% noise) |
-| `human_lung` *(v0.1.0 hold-out)* (32,472, 17) | K=42 · ARI 0.403 · NMI 0.701 · rF1 0.030 (2.38s GPU / 13.38s CPU) | ARI 0.427 · NMI 0.734 (4.48s) | 0.224–0.484 | ARI 0.416 | ARI 0.387 (18.1s) | ARI 0.214 (40% noise) |
-| `pbmc3k` *(v0.1.0 hold-out)* (2,638, 8) | K=6 · ARI 0.763 · NMI 0.810 · rF1 0.938 (0.27s GPU / 0.28s CPU) | ARI 0.928 · NMI 0.901 (0.36s) | 0.141–0.928 | ARI 0.914 | ARI 0.937 (3.3s) | ARI 0.000 (100% noise) |
-| `paul15` *(v0.1.0 hold-out)* (2,730, 19) | K=3 · ARI 0.236 · NMI 0.473 · rF1 0.031 (0.19s GPU / 0.23s CPU) | ARI 0.365 · NMI 0.577 (0.39s) | 0.169–0.365 | ARI 0.335 | ARI 0.340 (4.3s) | ARI 0.238 (24% noise) |
-
-### 4. Scaling to 10 Million Cells & Online Transfer
-
-| Benchmark | Cells ($N$) | Time (H100) | Peak VRAM | Verified Result |
-|---|---:|---:|---:|---|
-| 32D Gaussian Null (`null_1M_32d`) | 1,000,000 | 8.21 s | 4.46 GB | **$K = 1$ (PASS)** |
-| 20-Class Separated Blobs + 0.05% Rare (`atlas_1M`) | 1,000,000 | 7.79 s | 4.46 GB | **$K = 20$, ARI `1.000`, Rare F1 `1.000` (3/3 bit-identical)** |
-| 20-Class Separated Blobs + 0.05% Rare (`atlas_10M`) | 10,000,000 | 56.13 s | 5.68 GB | **$K = 20$, ARI `1.000`, Rare F1 `1.000`** |
-| Online `predict()` (`mnist_70k`, 20% of 8 in-dist. classes) | 11,211 queries | 0.035 s | — | **317,758 cells/s · ref unchanged · self-match 99.89% · test ARI `0.902` · OOD AUROC `0.878`** |
-| Online `predict()` (`hydra_22k`, 20% of in-dist. classes) | 4,348 queries | 0.008 s | — | **561,060 cells/s · ref unchanged · self-match 99.95% · test ARI `0.511` · OOD AUROC `0.902`** |
+### 4. Megascale Scaling (H100 GPU) & Online `predict()`
+- **`atlas_1M_20cls_rare`** (`1,000,000 × 32`, 20 classes incl. 0.05% rare, well-separated blobs): seed 77 `K = 20`, ARI **`1.0000`**, 0.05% rare F1 `1.0000` in **`9.30 s`** (`4.32 GB VRAM`, **3/3 consecutive runs bit-identical**); across 8 seeds (`77–84`), the 0.05% rare class is separated on **`1/8` seeds** and merged (`K = 19`, ARI `0.9994`) on `7/8` seeds due to unweighted 65k Voronoi dilution (see Limitation 5).
+- **`atlas_10M_20cls_rare`** (`10,000,000 × 32`, 20 classes incl. 0.05% rare, well-separated blobs): `K = 19`, ARI **`0.9994`**, 0.05% rare F1 `0.0114` in **`42.33 s`** (`4.32 GB VRAM`; see Limitation 5 on 0.05% centroid dilution).
+- **Online `predict()` on `mnist_70k`** (11,211 unseen queries, 2 held-out OOD digits): **`431,484` cells/s** (`0.026 s`), reference labels unchanged (`99.90%` self-prediction agreement), test ARI **`0.927`** (`NMI 0.928`), OOD novelty AUROC **`0.878`**, row-permutation ARI **`1.0000`**.
+- **Online `predict()` on `hydra_22k`** (4,348 unseen queries, 2 held-out OOD types): **`534,285` cells/s** (`0.008 s`), reference labels unchanged (`99.99%` self-prediction agreement), test ARI **`0.390`** (`NMI 0.717`), OOD novelty AUROC **`0.902`**, row-permutation ARI **`1.0000`**.
 
 ---
 
 ## Honest Limitations & Tradeoffs
 
-1. **Continuous Differentiation Trajectories (`paul15`):** When reference annotations subdivide a smooth, valley-free differentiation continuum into many pseudotime bins (e.g., Paul15's 19 myeloid progenitor states), FISSURE intentionally keeps continuous arms unsplit (`K = 3`, `ARI = 0.236`, `NMI = 0.473`) rather than carving arbitrary boundaries. Pair FISSURE with a dedicated trajectory/pseudotime method for continuous state progressions.
-2. **Comparison Against Tuned Baselines & Multi-Donor Atlases:** Without tuning, FISSURE beats default Leiden (`res=1.0`) on ARI across `mnist_70k`, `fmnist_70k`, `immune_33k`, `heart_60k` (`0.123 vs 0.081`), and `human_pancreas`, matches it on `hydra_22k` (`0.611 vs 0.611`), and trails default Leiden on `pbmc3k` (`0.763 vs 0.928`, though FISSURE recovers both Dendritic cells and Megakaryocytes and leads on rare-type F1 `0.938 vs 0.929`), `human_lung` (`0.403 vs 0.427`, where unintegrated multi-donor batch effects split shared cell types into `K=42` vs Leiden `K=41`, and v0.3.0 trades Rare F1 `0.103 -> 0.030` and NMI `0.710 -> 0.701` for higher ARI), and `paul15` (`0.236 vs 0.365`). When ground-truth resolution is known in advance, an oracle Leiden sweep (`0.2–5.0`) still outperforms zero-parameter FISSURE on 8 of the 9 real datasets (all except `fmnist_70k`).
-3. **Exact Duplicate Rows:** Because the stratified split assigns alternating sorted rows to $S_1$ and $S_2$, heavily replicated exact rows (e.g., 4× duplicated points) place identical copies in both folds and void the held-out null guarantee; deduplicate exact copies before fitting.
-4. **Concentric / Zero-Mean-Shift Shells ($\mu_A = \mu_B$):** Key 1 relies on a linear Fisher axis plus a one-sided separation guard and therefore intentionally does not split concentric shells sharing the same centroid.
-5. **Megascale Unweighted Voronoi Approximation ($N > 150\text{k}$):** Above $150\text{k}$ cells, FISSURE compresses points into $M \le 65{,}536$ unweighted Voronoi micro-centroids. While this deterministically recovers 0.05% rare populations (`500` cells in 1M, `5,000` in 10M) in `7.8 s – 56.1 s` on H100, ultra-tiny absolute-count populations ($\ll 0.01\%$ of $N$) can be absorbed into nearby Voronoi cells.
-6. **CPU vs. GPU Speed & Parity:** Exact parallel Numba $k$-NN runs on CPU up to `N = 75,000`, giving `0.952–1.000` CPU/GPU parity across all 18 benchmarks (including `1.000` parity and 5/5 rare recovery on `rare_extreme_50k`), while CUDA GPU delivers `7.7×–10.0×` speedups on 50k–70k datasets (`1.1×–12.6×` across all 18 benchmarks).
+1. **Small-$n$ & extreme-minority conservatism (no bespoke rare rescue path):** FISSURE v0.4.0 uses a single distribution-free 3-interval binomial valley law with Bonferroni control across all candidate merges. When a population is both very small and heavily outnumbered (`rare_extreme_50k` 25–100 cells vs 50,000; `pbmc3k` 15 Megakaryocytes), the binomial minimum sample-size floor prevents rejection at $\alpha \sim 10^{-6}$, conservatively preserving the parent cluster intact rather than introducing an uncalibrated heuristic override.
+2. **Continuous differentiation trajectories, saddle sheets & closed loops (`paul15`, `Sheet`, `Ring S^1`):** Because FISSURE requires an explicit held-out 1D density valley, smooth differentiation continua (`paul15`, `K = 2`, ARI `0.134`) are intentionally under-partitioned compared to modularity binning (`Leiden 1.0`, ARI `0.365`). On the published 50D high-curvature saddle-wave uniform sheet (`benchmarks/run_benchmarks.py`), multi-seed null pass rate is `8/12` (`12/24` fresh). On closed 1D loops (`Ring S^1`, `0/5` `K = 1`), the 2-to-1 Fiedler projection collapses the two semicircles across the empty center of the ring, so the central quartile tube passes through the ring's interior and splits the loop.
+3. **Unintegrated multi-donor batches & oracle-tuned Leiden sweeps:** On unintegrated multi-donor scRNA-seq (`human_pancreas`, `human_lung`, `immune_33k`), genuine donor-to-donor batch gaps are certified as separate clusters unless batches are integrated first. An oracle-tuned Leiden resolution sweep (`0.2–5.0`) beats zero-tuning FISSURE on all 9 real datasets when ground-truth resolution is known in advance; default Leiden `res=1.0` leads FISSURE on `mnist_70k`, `hydra_22k`, `human_lung`, `pbmc3k`, and `paul15`, while FISSURE leads default Leiden on `fmnist_70k`, `immune_33k`, `heart_60k`, and `human_pancreas` without tuning and with calibrated unimodal, Swiss-roll (`23/24`), and trajectory (`24/24`) null behavior (saddle sheet `12/24`).
+4. **Duplicate rows & CPU thread-count determinism:** Exact multi-fold duplicate rows (e.g., $\ge 4\times$ copies) can appear in both folds of the split; deduplicate inputs before fitting if exact duplicates are expected. Repeated runs and random row permutations are bit-identical at a fixed device and thread count, while floating-point reduction order in multithreaded CPU BLAS/Numba can cause minor boundary shifts across different thread counts.
+5. **CPU/GPU parity & megascale Voronoi scaling:** Up to `N = 75,000`, FISSURE uses exact $k$-NN on both CPU and GPU, giving **`1.0000–1.0000`** CPU/GPU ARI parity across all 18 benchmarks (`1.0000` on all 18) with **`2.9×–4.0×`** GPU speedups on 50k–70k datasets (`1.1×–4.1×` across all 18). Above `N = 150,000`, FISSURE switches to a documented memory/runtime Voronoi micro-quantization (`65,536` unweighted centroids with `float64` accumulation) that scales to 10M cells in ~42 s and 4.3 GB VRAM, which typically dilutes extreme-minority populations near `0.05%` (across 8 seeds at 1M, the 0.05% class is recovered on `1/8` seeds and merged into `K=19, ARI 0.9994` on `7/8` seeds; merged at 10M `K=19`).
 
 ---
 
 ## License & Citation
 
-MIT License. See [`LICENSE`](LICENSE) and [`CITATION.cff`](CITATION.cff).
+Released under the [MIT License](LICENSE). See [`CITATION.cff`](CITATION.cff) for citation metadata.

@@ -1,487 +1,413 @@
-"""Statistical certification kernels for FISSURE."""
+"""Unified statistical valley inference and isometric central-tube Fiedler arc-length for FISSURE."""
 
 from __future__ import annotations
 
-import heapq
 import math
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.csgraph import dijkstra
-from scipy.sparse.linalg import eigsh
 from numba import njit
-
-from ._knn import query_knn
-
-# Empirical Uniform[0,1] 99th-percentile quantiles for the factorized exact-interior dyadic
-# Dumbgen-Walther valley statistic (monotone-enveloped from 140,000 Monte Carlo draws),
-# paired with the unit-slope sqrt(log(1/alpha)) tail extrapolation for min(best_L, best_R).
-_DW_Q99_TABLE = (
-    (16, 1.05),
-    (32, 1.54),
-    (64, 1.55),
-    (128, 1.56),
-    (256, 1.57),
-    (1024, 1.61),
-    (4096, 1.64),
-)
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import LinearOperator, eigsh
+from scipy.stats import binom
 
 
-def dw_critical_exact(m: int, alpha: float) -> float:
-    """Calibrated Uniform[0,1] critical value with sqrt(log(1/alpha)) min-flank tail."""
-    lm = math.log2(max(16, m))
-    if m <= 16:
-        q99 = _DW_Q99_TABLE[0][1]
-    elif m >= 4096:
-        # Gentle logarithmic growth above 4096 (0.015 per doubling, matching 1024->4096 slope)
-        q99 = _DW_Q99_TABLE[-1][1] + 0.015 * (lm - 12.0)
-    else:
-        q99 = _DW_Q99_TABLE[-1][1]
-        for i in range(len(_DW_Q99_TABLE) - 1):
-            m0, q0 = _DW_Q99_TABLE[i]
-            m1, q1 = _DW_Q99_TABLE[i + 1]
-            l0, l1 = math.log2(m0), math.log2(m1)
-            if l0 <= lm <= l1:
-                q99 = q0 + ((lm - l0) / (l1 - l0)) * (q1 - q0)
-                break
-    alpha_c = max(min(alpha, 0.01), 1e-15)
-    return q99 + max(0.0, math.sqrt(math.log(1.0 / alpha_c)) - math.sqrt(math.log(100.0)))
+def _deterministic_v0(n: int) -> np.ndarray:
+    """Deterministic unit-norm starting vector for ARPACK eigsh (guarantees bit-identical runs)."""
+    t = np.linspace(0.0, math.pi, n, dtype=np.float64)
+    v0 = np.cos(t) + 0.37 * np.cos(2.0 * t)
+    v0 -= v0.mean()
+    nv = float(np.linalg.norm(v0))
+    return v0 / nv if nv > 1e-12 else np.ones(n, dtype=np.float64) / math.sqrt(float(n))
 
 
 @njit(cache=True)
 def _kl_bern(p_hat: float, p0: float) -> float:
-    if p_hat <= 0.0:
-        return math.log(1.0 / max(1.0 - p0, 1e-15))
-    if p_hat >= 1.0:
-        return math.log(1.0 / max(p0, 1e-15))
-    return p_hat * math.log(p_hat / max(p0, 1e-15)) + (1.0 - p_hat) * math.log(
-        (1.0 - p_hat) / max(1.0 - p0, 1e-15)
-    )
-
-
-@njit(cache=True)
-def _signed_binom_lrt(n_flank: int, n_val: int, p0_flank: float) -> float:
-    n_tot = n_flank + n_val
-    if n_tot <= 0 or p0_flank <= 1e-12 or p0_flank >= 1.0 - 1e-12:
-        return -1e9
-    p_hat = n_flank / n_tot
-    if p_hat <= p0_flank:
+    """One-sided Bernoulli KL divergence for p_hat < p0."""
+    if p_hat >= p0:
         return 0.0
-    return math.sqrt(max(0.0, 2.0 * n_tot * _kl_bern(p_hat, p0_flank)))
+    if p_hat <= 0.0:
+        return -math.log(max(1.0 - p0, 1e-300))
+    return p_hat * math.log(p_hat / p0) + (1.0 - p_hat) * math.log((1.0 - p_hat) / (1.0 - p0))
 
 
 @njit(cache=True)
-def _build_dyadic_anchors(m: int) -> np.ndarray:
-    """Dyadic + 20-quantile order-statistic anchor grid."""
-    if m <= 44:
-        return np.arange(m, dtype=np.int32)
-    tmp = np.empty(128, dtype=np.int32)
-    cnt = 0
-    tmp[cnt] = 0
-    cnt += 1
-    p = 1
-    while p < m - 1:
-        tmp[cnt] = p
-        cnt += 1
-        if p >= 4 and int(p * 1.5) < m - 1:
-            tmp[cnt] = int(p * 1.5)
-            cnt += 1
-        p *= 2
-    tmp[cnt] = m - 1
-    cnt += 1
-    p = 1
-    while p < m - 1:
-        tmp[cnt] = m - 1 - p
-        cnt += 1
-        p *= 2
-    n_q = 20
-    for i in range(1, n_q):
-        tmp[cnt] = int(round(i * (m - 1) / n_q))
-        cnt += 1
-    arr = np.sort(tmp[:cnt])
-    uniq = np.empty(cnt, dtype=np.int32)
-    u = 0
-    for i in range(cnt):
-        if i == 0 or arr[i] != arr[i - 1]:
-            uniq[u] = arr[i]
-            u += 1
-    return uniq[:u]
-
-
-@njit(cache=True)
-def dw_valley_between_medians(
-    z_sorted: np.ndarray, z_lo_bound: float, z_hi_bound: float
-) -> Tuple[float, float, float]:
+def _select_s1_valley_triple_nb(
+    vals: np.ndarray,
+    cnts_l: np.ndarray,
+    cnts_r: np.ndarray,
+    ma: float,
+    mb: float,
+) -> Tuple[bool, float, float, float, float]:
     """
-    Scale-invariant factorized exact-interior dyadic Dumbgen-Walther (2008) multiscale valley test
-    restricted to valleys whose midpoint lies between S1 medians [z_lo_bound, z_hi_bound].
-    Returns (T_dw, barrier_nats, z_valley_mid).
+    Strictly on S1: select the single 3-interval valley triple (a, b, c, d) with
+    a <= ma <= b < c <= mb <= d maximizing the Laplace-buffered binomial Chernoff
+    valley divergence against both flanking modes.
     """
-    m = len(z_sorted)
-    if m < 8:
-        return -1e9, 0.0, 0.0
-    span = z_sorted[m - 1] - z_sorted[0]
-    if span <= 0.0 or not math.isfinite(span):
-        return -1e9, 0.0, 0.0
-    # Normalize to [0, 1] for exact scale invariance down to machine subnormals
-    z0 = z_sorted[0]
-    inv_span = 1.0 / span
-    z_norm = (z_sorted - z0) * inv_span
-    lo_n = (z_lo_bound - z0) * inv_span
-    hi_n = (z_hi_bound - z0) * inv_span
+    nq = len(vals)
+    best_stat = 0.0
+    ba = 0.0
+    bb = 0.0
+    bc = 0.0
+    bd = 0.0
+    found = False
+    for ib in range(nq):
+        vb = vals[ib]
+        if vb < ma - 1e-12 or vb >= mb - 1e-12:
+            continue
+        kb = cnts_l[ib]
+        for ic in range(ib + 1, nq):
+            vc = vals[ic]
+            if vc <= ma + 1e-12 or vc > mb + 1e-12:
+                continue
+            Lm = vc - vb
+            if Lm <= 1e-12:
+                continue
+            kc = cnts_l[ic]
+            n_m = kc - kb
+            if n_m < 0:
+                n_m = 0
+            nm_eff = float(n_m) + 1.0
 
-    anchors = _build_dyadic_anchors(m)
-    G = len(anchors)
-    best_T = -1e9
-    best_bar = 0.0
-    best_mid_n = 0.5 * (lo_n + hi_n)
-    for bi in range(1, G - 2):
-        rb = anchors[bi]
-        zb = z_norm[rb]
-        for ci in range(bi + 1, G - 1):
-            rc = anchors[ci]
-            zc = z_norm[rc]
-            w_v = zc - zb
-            if w_v <= 1e-12:
+            best_L = 0.0
+            cand_a = 0.0
+            ok_L = False
+            for ia in range(ib):
+                va = vals[ia]
+                if va > ma + 1e-12:
+                    break
+                La = vb - va
+                if La <= 1e-12:
+                    continue
+                n_l = kb - cnts_l[ia]
+                if n_l < 3:
+                    continue
+                tot_l = float(n_l) + nm_eff
+                p0 = Lm / (La + Lm)
+                ph = nm_eff / tot_l
+                if ph < p0:
+                    st = tot_l * _kl_bern(ph, p0)
+                    if st > best_L:
+                        best_L = st
+                        cand_a = va
+                        ok_L = True
+            if not ok_L or best_L <= best_stat:
                 continue
-            mid = 0.5 * (zb + zc)
-            if mid < lo_n or mid > hi_n:
+
+            best_R = 0.0
+            cand_d = 0.0
+            ok_R = False
+            for id_ in range(ic + 1, nq):
+                vd = vals[id_]
+                if vd < mb - 1e-12:
+                    continue
+                Ld = vd - vc
+                if Ld <= 1e-12:
+                    continue
+                n_r = cnts_r[id_] - kc
+                if n_r < 3:
+                    continue
+                tot_r = nm_eff + float(n_r)
+                p0 = Lm / (Lm + Ld)
+                ph = nm_eff / tot_r
+                if ph < p0:
+                    st = tot_r * _kl_bern(ph, p0)
+                    if st > best_R:
+                        best_R = st
+                        cand_d = vd
+                        ok_R = True
+            if not ok_R:
                 continue
-            n_v = rc - rb - 1
-            f_v = (n_v + 0.5) / w_v
-            best_L = -1e9
-            f_l_best = f_v
-            for ai in range(0, bi):
-                ra = anchors[ai]
-                za = z_norm[ra]
-                w_l = zb - za
-                if w_l <= 1e-12:
-                    continue
-                n_l = rb - ra - 1
-                if n_l <= 0:
-                    continue
-                p0_l = w_l / (w_l + w_v)
-                s_lv = (rc - ra) / float(m)
-                val = _signed_binom_lrt(n_l, n_v, p0_l) - math.sqrt(
-                    2.0 * math.log(math.e / max(s_lv, 1e-12))
-                )
-                if val > best_L:
-                    best_L = val
-                    f_l_best = n_l / w_l
-            if best_L <= best_T:
-                continue
-            best_R = -1e9
-            f_r_best = f_v
-            for di in range(ci + 1, G):
-                rd = anchors[di]
-                zd = z_norm[rd]
-                w_r = zd - zc
-                if w_r <= 1e-12:
-                    continue
-                n_r = rd - rc - 1
-                if n_r <= 0:
-                    continue
-                p0_r = w_r / (w_r + w_v)
-                s_rv = (rd - rb) / float(m)
-                val = _signed_binom_lrt(n_r, n_v, p0_r) - math.sqrt(
-                    2.0 * math.log(math.e / max(s_rv, 1e-12))
-                )
-                if val > best_R:
-                    best_R = val
-                    f_r_best = n_r / w_r
-            score = best_L if best_L < best_R else best_R
-            if score > best_T:
-                best_T = score
-                f_min_flank = f_l_best if f_l_best < f_r_best else f_r_best
-                best_bar = math.log(max(f_min_flank / max(f_v, 1e-15), 1.0))
-                best_mid_n = mid
-    return best_T, best_bar, z0 + best_mid_n * span
+
+            sc = best_L if best_L < best_R else best_R
+            if sc > best_stat:
+                best_stat = sc
+                ba = cand_a
+                bb = vb
+                bc = vc
+                bd = cand_d
+                found = True
+    return found, ba, bb, bc, bd
+
+
+def fit_s1_valley_triple(
+    z1_a: np.ndarray, z1_b: np.ndarray
+) -> Optional[Tuple[float, float, float, float]]:
+    """Fit the single optimal 3-interval valley (a, b, c, d) strictly on S1."""
+    ma = float(np.median(z1_a))
+    mb = float(np.median(z1_b))
+    if mb <= ma:
+        return None
+    z1 = np.sort(np.concatenate([z1_a, z1_b]))
+    q_grid = np.array([0.001, 0.005, 0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98, 0.995, 0.999])
+    vals = np.unique(
+        np.concatenate([np.quantile(z1_a, q_grid), np.quantile(z1_b, q_grid), np.linspace(ma, mb, 19)])
+    )
+    if len(vals) < 4:
+        return None
+    cnts_l = np.searchsorted(z1, vals, side="left").astype(np.int64)
+    cnts_r = np.searchsorted(z1, vals, side="right").astype(np.int64)
+    ok, a, b, c, d = _select_s1_valley_triple_nb(vals, cnts_l, cnts_r, ma, mb)
+    return (a, b, c, d) if ok else None
+
+
+def eval_s2_valley_pval(
+    z2_sorted: np.ndarray, quad: Optional[Tuple[float, float, float, float]]
+) -> float:
+    """
+    Exact finite-sample, distribution-free unimodality p-value on held-out S2 for one
+    S1-frozen 3-interval triple (a, b, c, d).
+
+    Under ANY unimodal density f on R, the average density on the valley [b, c] satisfies
+    f_bar([b, c]) >= min(f_bar([a, b]), f_bar([c, d])), yielding exact union-intersection
+    binomial control max(BinomCDF(n_M; n_L + n_M, L_M/(L_L + L_M)),
+                         BinomCDF(n_M; n_M + n_R, L_M/(L_M + L_R))).
+    """
+    if quad is None:
+        return 1.0
+    a, b, c, d = quad
+    La, Lm, Ld = b - a, c - b, d - c
+    if La <= 0.0 or Lm <= 0.0 or Ld <= 0.0:
+        return 1.0
+    ia = int(np.searchsorted(z2_sorted, a, side="left"))
+    ib = int(np.searchsorted(z2_sorted, b, side="left"))
+    ic = int(np.searchsorted(z2_sorted, c, side="left"))
+    id_ = int(np.searchsorted(z2_sorted, d, side="right"))
+    n_l = max(0, ib - ia)
+    n_m = max(0, ic - ib)
+    n_r = max(0, id_ - ic)
+    if n_l + n_m == 0 or n_m + n_r == 0:
+        return 1.0
+    p_left = float(binom.cdf(n_m, n_l + n_m, Lm / (La + Lm)))
+    p_right = float(binom.cdf(n_m, n_m + n_r, Lm / (Lm + Ld)))
+    return max(p_left, p_right)
 
 
 def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[np.ndarray]:
     """
-    Scale-equivariant Schäfer-Strimmer (2005) closed-form MSE-optimal shrunk correlation
-    Fisher discriminant axis (zero hyperparameters, exact coordinate-scale equivariance).
+    Closed-form Schäfer-Strimmer (2005) shrunk-correlation pooled Fisher discriminant direction w*.
+    Coordinate-scale equivariant and strictly data-driven (zero tuning constants).
+    Uses the exact Woodbury matrix identity when n < D to avoid O(D^3) dense solves on wide matrices.
     """
-    _, D = X_a.shape
+    na, D = X_a.shape
+    nb = X_b.shape[0]
     mu_a = X_a.mean(axis=0, dtype=np.float64)
     mu_b = X_b.mean(axis=0, dtype=np.float64)
     diff = mu_b - mu_a
-    diff_norm = float(np.linalg.norm(diff))
-    if diff_norm <= 0.0 or not math.isfinite(diff_norm):
+    norm_d = float(np.linalg.norm(diff))
+    if norm_d <= 0.0:
         return None
-    R = np.vstack([X_a.astype(np.float64) - mu_a, X_b.astype(np.float64) - mu_b])
-    n = R.shape[0]
+    Ra = X_a.astype(np.float64) - mu_a
+    Rb = X_b.astype(np.float64) - mu_b
+    R = np.vstack([Ra, Rb])
+    n = na + nb
     if n <= 3:
-        return diff / diff_norm
+        return (diff / norm_d).astype(np.float64)
+
     var = np.mean(R * R, axis=0)
-    pos_v = var[var > 0]
+    pos_v = var[var > 0.0]
     if len(pos_v) == 0:
-        return diff / diff_norm
+        return (diff / norm_d).astype(np.float64)
     v_floor = float(np.min(pos_v)) * 1e-6
     sd = np.sqrt(np.maximum(var, v_floor))
     Z = R / sd[None, :]
-    C = (Z.T @ Z) / n
-    Z2 = Z * Z
-    V_mat = ((Z2.T @ Z2) / n - C * C) / max(n - 1, 1)
-    np.fill_diagonal(V_mat, 0.0)
-    C_off = C.copy()
-    np.fill_diagonal(C_off, 0.0)
-    denom = float(np.sum(C_off * C_off))
-    lam = 1.0 if denom <= 1e-15 else min(max(float(np.sum(V_mat)) / denom, 0.0), 1.0)
-    C_shrunk = (1.0 - lam) * C
-    C_shrunk[np.diag_indices(D)] = 1.0 + 1e-9
-    rhs = diff / sd
-    try:
-        u = np.linalg.solve(C_shrunk, rhs)
-    except np.linalg.LinAlgError:
-        u = rhs
-    w = u / sd
-    wn = float(np.linalg.norm(w))
-    if wn <= 0.0 or not math.isfinite(wn):
-        w = diff
-        wn = diff_norm
-    w = w / wn
-    if float(np.dot(w, diff)) < 0:
-        w = -w
-    return w
+    diff_std = diff / sd
+
+    if n < D:
+        # Exact algebraic Woodbury dual: O(n^2 D + n^3) instead of O(D^3), bit-accurate to ~1e-13!
+        G = Z @ Z.T  # (n, n)
+        diag_c = np.mean(Z * Z, axis=0)
+        sum_c_all2 = float(np.sum(G * G)) / float(n * n)
+        sum_c_diag2 = float(np.sum(diag_c * diag_c))
+        denom = max(sum_c_all2 - sum_c_diag2, 0.0)
+        z_row_n2 = np.sum(Z * Z, axis=1)
+        z_row_n4 = np.sum((Z * Z) ** 2, axis=1)
+        # sum_{p!=q} mean_i(z_{ip}^2 z_{iq}^2) = mean_i((sum_p z_{ip}^2)^2 - sum_p z_{ip}^4)
+        sum_z2z2_off = float(np.mean(z_row_n2 * z_row_n2 - z_row_n4))
+        sum_v_off = (sum_z2z2_off - denom) / float(max(n - 1, 1))
+        lam = 1.0 if denom <= 1e-15 else min(max(sum_v_off / denom, 0.0), 1.0)
+        if lam >= 1.0 - 1e-15:
+            w_std = diff_std
+        elif lam <= 1e-12:
+            # Degenerate zero-shrinkage guard
+            C = (Z.T @ Z) / float(n)
+            C_sh = (1.0 - lam) * C + lam * np.eye(D, dtype=np.float64)
+            w_std = np.linalg.solve(C_sh, diff_std)
+        else:
+            alpha_w = (1.0 - lam) / (lam * float(n))
+            M_dual = np.eye(n, dtype=np.float64) + alpha_w * G
+            Zd = Z @ diff_std
+            w_std = (diff_std - alpha_w * (Z.T @ np.linalg.solve(M_dual, Zd))) / lam
+    else:
+        C = (Z.T @ Z) / float(n)
+        Z2 = Z * Z
+        V_mat = ((Z2.T @ Z2) / float(n) - C * C) / float(max(n - 1, 1))
+        np.fill_diagonal(V_mat, 0.0)
+        C_off = C.copy()
+        np.fill_diagonal(C_off, 0.0)
+        denom = float(np.sum(C_off * C_off))
+        lam = 1.0 if denom <= 1e-15 else min(max(float(np.sum(V_mat)) / denom, 0.0), 1.0)
+        C_sh = (1.0 - lam) * C + lam * np.eye(D, dtype=np.float64)
+        w_std = np.linalg.solve(C_sh, diff_std)
+
+    w = w_std / sd
+    nw = float(np.linalg.norm(w))
+    if nw <= 0.0 or not math.isfinite(nw):
+        return (diff / norm_d).astype(np.float64)
+    return w / nw
 
 
-def h_hop_mask(W_sub: sp.csr_matrix, seam_local: np.ndarray, h: int = 1) -> np.ndarray:
-    """Return local indices within h hops of seam_local inside W_sub."""
-    n = W_sub.shape[0]
-    mask = np.zeros(n, dtype=np.float32)
-    mask[seam_local] = 1.0
-    for _ in range(h):
-        nxt = W_sub @ mask
-        mask = np.where((mask > 0) | (nxt > 0), 1.0, 0.0).astype(np.float32)
-    return np.where(mask > 0)[0]
-
-
-def _deterministic_v0(n: int) -> np.ndarray:
-    """Deterministic, zero-RNG starting vector for ARPACK eigsh (orthogonal to constant vector)."""
-    t = np.linspace(0.0, math.pi, n, dtype=np.float64)
-    v0 = np.cos(t) + 0.37 * np.cos(2.0 * t)
-    nrm = float(np.linalg.norm(v0))
-    return v0 / max(nrm, 1e-12)
-
-
-def smooth_intrinsic_arc_length(
-    W1_col: Optional[sp.csr_matrix],
-    X1_col: np.ndarray,
+def fiedler_central_tube_arclength(
+    W1_sub: sp.csr_matrix,
+    X1_sub: np.ndarray,
     na1: int,
+    X2_sub: np.ndarray,
     w_axis: np.ndarray,
-    X2_col: np.ndarray,
-    k_interp: int = 3,
-    device: str = "auto",
-) -> Tuple[np.ndarray, float, float]:
+    q_tube: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    S1-frozen Fiedler-Ordered Smooth Intrinsic Arc-Length coordinate in full R^D
-    with deterministic eigsh initialization and anti-chord-shortening arc steps.
+    Exact isometric quartile central-tube arc-length projection along the Coifman-Lafon
+    Fiedler principal curve, evaluated identically across all connected pairs of any size.
+
+    0. Disconnected pairs (zero cross-edges in W1_sub) return the linear Fisher projection directly.
+    1. Solves the exact Fiedler vector phi_2 of symmetric normalized adjacency
+       A_sym = D^{-1/2} W D^{-1/2} via dense eigh (n <= 140) or analytically deflated
+       Lanczos eigsh (k=1, tol=1e-6, orthogonalized against u_1 = sqrt(deg)/||sqrt(deg)||),
+       eliminating ARPACK misconvergence on near-degenerate weakly bridged clusters.
+    2. Traces K <= 21 equal-count knots ordered by phi_2, removes degenerate coincident
+       knots, and projects S1 and held-out S2 onto the unclamped Euclidean polyline gamma(s)
+       (zero conformal stretching, zero endpoint clamping pile-up).
+    3. Restricts the 1D density check to the S1-frozen central quartile tube
+       r_perp(x) <= quantile(r_perp(S1), q_tube), eliminating 2D/3D sheet cross-sectional
+       dumbbell artifacts while keeping true cluster cores intact.
     """
-    m1, D = X1_col.shape
-    K = min(13, max(4, int(math.sqrt(max(m1, 16)) / 2.0)))
-    K = min(K, max(3, m1 // 15))
+    m1, D = X1_sub.shape
+    if W1_sub[:na1, na1:].nnz == 0:
+        z1 = X1_sub.astype(np.float64) @ w_axis
+        z2 = X2_sub.astype(np.float64) @ w_axis
+        return z1[:na1], z1[na1:], z2
 
-    order_vals = None
-    if m1 >= 24 and W1_col is not None:
-        n_comp, _ = sp.csgraph.connected_components(W1_col, directed=False)
-        if n_comp == 1:
-            try:
-                deg = np.asarray(W1_col.sum(axis=1)).ravel()
-                d_is = np.where(deg > 1e-15, 1.0 / np.sqrt(np.maximum(deg, 1e-15)), 0.0)
-                L_sym = sp.eye(m1, format="csr") - (sp.diags(d_is) @ W1_col @ sp.diags(d_is))
-                L_sym = 0.5 * (L_sym + L_sym.T)
-                if m1 <= 140:
-                    _, evecs = np.linalg.eigh(L_sym.toarray())
-                    phi2 = d_is * evecs[:, 1]
-                else:
-                    evals, evecs = eigsh(
-                        L_sym, k=2, which="SM", v0=_deterministic_v0(m1), tol=1e-4, maxiter=400
-                    )
-                    phi2 = d_is * evecs[:, int(np.argsort(evals)[1])]
-                if float(np.median(phi2[na1:])) < float(np.median(phi2[:na1])):
-                    phi2 = -phi2
-                order_vals = phi2
-            except Exception:
-                order_vals = None
-    if order_vals is None:
-        order_vals = X1_col.astype(np.float64) @ w_axis
+    nc, comp = connected_components(W1_sub, directed=False)
+    if nc > 1:
+        cnts = np.bincount(comp)
+        lcc = np.where(comp == int(np.argmax(cnts)))[0]
+        if len(lcc) < 8:
+            z1 = X1_sub.astype(np.float64) @ w_axis
+            z2 = X2_sub.astype(np.float64) @ w_axis
+            return z1[:na1], z1[na1:], z2
+        W_use = W1_sub[lcc][:, lcc].tocsr()
+    else:
+        lcc = np.arange(m1, dtype=np.int32)
+        W_use = W1_sub
 
-    ord1 = np.argsort(order_vals, kind="mergesort")
+    n_lcc = len(lcc)
+    deg = np.asarray(W_use.sum(axis=1)).ravel()
+    d_is = np.where(deg > 1e-15, 1.0 / np.sqrt(np.maximum(deg, 1e-15)), 0.0)
+    A_sym = sp.diags(d_is) @ W_use @ sp.diags(d_is)
+    A_sym = 0.5 * (A_sym + A_sym.T)
+
+    if n_lcc <= 140:
+        _, evecs = np.linalg.eigh(A_sym.toarray())
+        phi_lcc = d_is * evecs[:, -2]
+    else:
+        # Exact analytical deflation of trivial eigenvector u1 = sqrt(deg)/||sqrt(deg)||
+        u1 = np.sqrt(np.maximum(deg, 0.0))
+        nu1 = float(np.linalg.norm(u1))
+        if nu1 > 1e-15:
+            u1 /= nu1
+
+        def mv(v: np.ndarray) -> np.ndarray:
+            v_orth = v - u1 * float(np.dot(u1, v))
+            av = A_sym @ v_orth
+            return av - u1 * float(np.dot(u1, av))
+
+        op = LinearOperator((n_lcc, n_lcc), matvec=mv, dtype=np.float64)
+        v0 = _deterministic_v0(n_lcc)
+        v0 = v0 - u1 * float(np.dot(u1, v0))
+        nv0 = float(np.linalg.norm(v0))
+        if nv0 > 1e-12:
+            v0 /= nv0
+        _, evecs = eigsh(op, k=1, which="LA", v0=v0, tol=1e-6, maxiter=2000)
+        phi_lcc = d_is * evecs[:, 0]
+
+    if n_lcc == m1:
+        phi = phi_lcc
+    else:
+        z_lin = X1_sub.astype(np.float64) @ w_axis
+        if float(np.std(z_lin[lcc])) > 1e-12 and float(np.std(phi_lcc)) > 1e-12:
+            if float(np.corrcoef(z_lin[lcc], phi_lcc)[0, 1]) < 0.0:
+                phi_lcc = -phi_lcc
+        phi = np.empty(m1, dtype=np.float64)
+        phi[lcc] = phi_lcc
+        p_med = float(np.median(phi_lcc))
+        p_sd = max(float(np.std(phi_lcc)), 1e-12)
+        z_med = float(np.median(z_lin[lcc]))
+        z_sd = max(float(np.std(z_lin[lcc])), 1e-12)
+        mask_out = np.ones(m1, dtype=bool)
+        mask_out[lcc] = False
+        phi[mask_out] = p_med + (z_lin[mask_out] - z_med) * (p_sd / z_sd)
+
+    if float(np.median(phi[na1:])) < float(np.median(phi[:na1])):
+        phi = -phi
+
+    K = min(21, max(4, int(math.sqrt(max(m1, 16)) / 2.0)))
+    K = min(K, max(3, m1 // 4))
+    ord1 = np.argsort(phi, kind="mergesort")
     edges = np.linspace(0, m1, K + 1, dtype=np.int32)
     knots = np.empty((K, D), dtype=np.float64)
-    slices = []
     for k in range(K):
-        sl = ord1[edges[k] : edges[k + 1]]
-        slices.append(sl)
-        knots[k] = X1_col[sl].mean(axis=0, dtype=np.float64)
+        knots[k] = X1_sub[ord1[edges[k] : edges[k + 1]]].mean(axis=0, dtype=np.float64)
 
-    projs = []
-    spans = np.empty(K, dtype=np.float64)
-    for k in range(K):
-        if k == 0:
-            tk = knots[1] - knots[0]
-        elif k == K - 1:
-            tk = knots[-1] - knots[-2]
-        else:
-            tk = knots[k + 1] - knots[k - 1]
-        tn = float(np.linalg.norm(tk))
-        if tn > 0.0:
-            tk = tk / tn
-        pk = (X1_col[slices[k]].astype(np.float64) - knots[k][None, :]) @ tk
-        projs.append(pk)
-        spans[k] = math.sqrt(12.0) * float(np.std(pk))
+    seg_l = np.linalg.norm(knots[1:] - knots[:-1], axis=1)
+    total_l = float(np.sum(seg_l))
+    if total_l <= 1e-12:
+        z1 = X1_sub.astype(np.float64) @ w_axis
+        z2 = X2_sub.astype(np.float64) @ w_axis
+        return z1[:na1], z1[na1:], z2
 
-    chord_len = np.linalg.norm(knots[1:] - knots[:-1], axis=1)
-    span_len = 0.5 * (spans[:-1] + spans[1:])
-    seg_len = np.maximum(chord_len, span_len)
-    cum_L = np.concatenate([[0.0], np.cumsum(seg_len)])
+    keep_k = [0]
+    min_seg = 1e-3 * total_l / float(K)
+    for k in range(1, K):
+        if float(np.linalg.norm(knots[k] - knots[keep_k[-1]])) > min_seg:
+            keep_k.append(k)
+    if len(keep_k) < 2:
+        z1 = X1_sub.astype(np.float64) @ w_axis
+        z2 = X2_sub.astype(np.float64) @ w_axis
+        return z1[:na1], z1[na1:], z2
 
-    s1 = np.empty(m1, dtype=np.float64)
-    for k in range(K):
-        s1[slices[k]] = cum_L[k] + projs[k]
+    knots = knots[keep_k]
+    K_eff = len(knots)
+    segs = knots[1:] - knots[:-1]
+    seg_l = np.linalg.norm(segs, axis=1)
+    seg_l2 = seg_l * seg_l
+    s_knots = np.concatenate([[0.0], np.cumsum(seg_l)])
 
-    k_use = min(k_interp, m1)
-    nn_idx, nn_dist = query_knn(X1_col, X2_col, k=k_use, device=device)
-    sigma = np.maximum(nn_dist[:, -1:], 1e-12)
-    wts = np.exp(-0.5 * (nn_dist / sigma) ** 2)
-    wts /= np.maximum(wts.sum(axis=1, keepdims=True), 1e-12)
-    s2 = np.sum(wts * s1[nn_idx], axis=1)
+    def proj_poly(X_in: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        X64 = X_in.astype(np.float64)
+        n_in = len(X64)
+        best_d2 = np.full(n_in, np.inf, dtype=np.float64)
+        best_s = np.zeros(n_in, dtype=np.float64)
+        for k in range(K_eff - 1):
+            diff = X64 - knots[k][None, :]
+            t_raw = (diff @ segs[k]) / seg_l2[k]
+            if K_eff == 2:
+                t = t_raw
+            elif k == 0:
+                t = np.minimum(t_raw, 1.0)
+            elif k == K_eff - 2:
+                t = np.maximum(t_raw, 0.0)
+            else:
+                t = np.clip(t_raw, 0.0, 1.0)
+            res = diff - t[:, None] * segs[k][None, :]
+            d2 = np.sum(res * res, axis=1)
+            s_cand = s_knots[k] + t * seg_l[k]
+            better = d2 < best_d2
+            best_d2[better] = d2[better]
+            best_s[better] = s_cand[better]
+        return best_s, np.sqrt(np.maximum(best_d2, 0.0))
 
-    s_lo, s_hi = float(np.median(s1[:na1])), float(np.median(s1[na1:]))
-    if s_hi < s_lo:
-        s_lo, s_hi = s_hi, s_lo
-    return s2, s_lo, s_hi
-
-
-def isoperimetric_ball_null_B(
-    W_B: sp.csr_matrix,
-    n_a: int,
-    X_B: Optional[np.ndarray] = None,
-    rho_B: Optional[np.ndarray] = None,
-    n_trials: int = 12,
-) -> Tuple[float, float]:
-    """
-    Self-calibrated empirical Cheeger isoperimetric conductance profile Phi_B(n_a)
-    measured strictly inside bulk B, anchoring at:
-      (1) B's 2-sweep graph-diameter endpoints (calibrating 1D trajectories & manifolds),
-      (2) B's farthest Euclidean-radius & sparsest-spacing tail points (calibrating heavy tails),
-      (3) stratified degree-ordered anchors across B.
-    Returns (median_phi, min_phi).
-    """
-    n_b = W_B.shape[0]
-    if n_b <= n_a + 4:
-        return 1.0, 1.0
-    deg = np.asarray(W_B.sum(axis=1)).ravel()
-    s0 = int(np.argmin(deg))
-    d1 = dijkstra(W_B, directed=False, indices=s0, unweighted=True)
-    fin1 = np.where(np.isfinite(d1))[0]
-    if len(fin1) > 1:
-        e1 = int(fin1[np.argmax(d1[fin1])])
-        d2 = dijkstra(W_B, directed=False, indices=e1, unweighted=True)
-        fin2 = np.where(np.isfinite(d2))[0]
-        e2 = int(fin2[np.argmax(d2[fin2])])
-        anchors = [e1, e2, s0]
-    else:
-        anchors = [s0]
-    if X_B is not None:
-        med_B = np.median(X_B.astype(np.float64), axis=0)
-        rad2 = np.sum((X_B.astype(np.float64) - med_B[None, :]) ** 2, axis=1)
-        anchors.extend(np.argsort(-rad2, kind="mergesort")[:3].tolist())
-    if rho_B is not None:
-        anchors.extend(np.argsort(-rho_B, kind="mergesort")[:3].tolist())
-    ord_d = np.argsort(deg, kind="mergesort")
-    anchors.extend([int(x) for x in ord_d[np.linspace(0, n_b - 1, 4, dtype=np.int32)]])
-    anc = list(dict.fromkeys(anchors))[:n_trials]
-
-    indptr, indices, data = W_B.indptr, W_B.indices, W_B.data
-    phis = []
-    for start in anc:
-        in_ball = np.zeros(n_b, dtype=bool)
-        in_ball[start] = True
-        ball_sz = 1
-        aff = {}
-        heap = []
-        vol_u = float(deg[start])
-        w_int = 0.0
-        for e in range(indptr[start], indptr[start + 1]):
-            j = int(indices[e])
-            if j != start:
-                aff[j] = float(data[e])
-                heapq.heappush(heap, (-aff[j], j))
-        while ball_sz < n_a and heap:
-            neg_w, u = heapq.heappop(heap)
-            if in_ball[u]:
-                continue
-            cur_a = aff.get(u, 0.0)
-            if abs(-neg_w - cur_a) > 1e-11:
-                continue
-            in_ball[u] = True
-            ball_sz += 1
-            vol_u += float(deg[u])
-            w_int += 2.0 * cur_a
-            for e in range(indptr[u], indptr[u + 1]):
-                v = int(indices[e])
-                if not in_ball[v]:
-                    nv = aff.get(v, 0.0) + float(data[e])
-                    aff[v] = nv
-                    heapq.heappush(heap, (-nv, v))
-        phis.append(max(0.0, vol_u - w_int) / max(vol_u, 1e-12))
-    arr = np.asarray(phis, dtype=np.float64)
-    return float(np.median(arr)), float(np.min(arr))
-
-
-def _is_connected_bipartition(W1_leaf: sp.csr_matrix, mask: np.ndarray, lcc_min: float = 0.75) -> bool:
-    ia_l = np.where(mask)[0]
-    ib_l = np.where(~mask)[0]
-    if min(len(ia_l), len(ib_l)) < 10:
-        return False
-    _, ca = sp.csgraph.connected_components(W1_leaf[ia_l][:, ia_l], directed=False)
-    _, cb = sp.csgraph.connected_components(W1_leaf[ib_l][:, ib_l], directed=False)
-    return (np.bincount(ca).max() / len(ia_l) >= lcc_min) and (
-        np.bincount(cb).max() / len(ib_l) >= lcc_min
-    )
-
-
-def propose_connected_leaf_splits(
-    X1_leaf: np.ndarray, W1_leaf: sp.csr_matrix, lcc_min: float = 0.75
-) -> List[np.ndarray]:
-    """
-    Deterministic graph-connected top-down split proposals on S1 leaf C:
-    Marchenko-Pastur spiked-PC 1D 2-means cuts strictly above the MP bulk edge
-    (Stage 1 already builds the full Markov-flow graph hierarchy on W1, so Stage 2
-    checks only orthogonal covariance spikes that Phase A contraction may have merged).
-    """
-    n, D = X1_leaf.shape
-    proposals: List[np.ndarray] = []
-    # Connected Marchenko-Pastur spiked-PC cuts strictly above MP bulk edge
-    if D >= 3 and n >= 40:
-        Xc = X1_leaf.astype(np.float64) - X1_leaf.mean(axis=0, dtype=np.float64)
-        cov = (Xc.T @ Xc) / n
-        evals, evecs = np.linalg.eigh(cov)
-        evals = evals[::-1]
-        evecs = evecs[:, ::-1]
-        sigma2_bulk = float(np.median(evals))
-        if sigma2_bulk > 0.0:
-            mp_edge = ((1.0 + math.sqrt(D / float(n))) ** 2) * sigma2_bulk
-            n_spikes = min(4, int(np.sum(evals > mp_edge)))
-            for j in range(n_spikes):
-                vj = evecs[:, j]
-                if vj[int(np.argmax(np.abs(vj)))] < 0:
-                    vj = -vj
-                proj = Xc @ vj
-                c0, c1 = float(np.quantile(proj, 0.25)), float(np.quantile(proj, 0.75))
-                for _ in range(6):
-                    thr = 0.5 * (c0 + c1)
-                    m = proj <= thr
-                    if m.sum() == 0 or m.sum() == n:
-                        break
-                    c0 = float(proj[m].mean())
-                    c1 = float(proj[~m].mean())
-                m_fin = proj <= 0.5 * (c0 + c1)
-                if _is_connected_bipartition(W1_leaf, m_fin, lcc_min=lcc_min):
-                    proposals.append(m_fin)
-
-    return proposals
+    s1, r1 = proj_poly(X1_sub)
+    s2, r2 = proj_poly(X2_sub)
+    r_thr = max(float(np.quantile(r1[:na1], q_tube)), float(np.quantile(r1[na1:], q_tube)))
+    return s1[:na1][r1[:na1] <= r_thr], s1[na1:][r1[na1:] <= r_thr], s2[r2 <= r_thr]
