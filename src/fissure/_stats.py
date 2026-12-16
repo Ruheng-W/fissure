@@ -244,7 +244,8 @@ def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[
         np.fill_diagonal(C_off, 0.0)
         denom = float(np.sum(C_off * C_off))
         lam = 1.0 if denom <= 1e-15 else min(max(float(np.sum(V_mat)) / denom, 0.0), 1.0)
-        C_sh = (1.0 - lam) * C + lam * np.eye(D, dtype=np.float64)
+        lam_eff = max(lam, 1e-9)
+        C_sh = (1.0 - lam_eff) * C + lam_eff * np.eye(D, dtype=np.float64)
         w_std = np.linalg.solve(C_sh, diff_std)
 
     w = w_std / sd

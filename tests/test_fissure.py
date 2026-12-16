@@ -263,3 +263,12 @@ def test_edge_cases_ood_continuity_and_cuda_parity():
     l_cpu = fissure(X, device="cpu")
     l_gpu = fissure(X, device="cuda")
     assert adjusted_rand_score(l_cpu, l_gpu) > 0.999
+
+
+def test_dense_fisher_singular_shrinkage_guard():
+    """Dense Fisher solve guards zero Ledoit-Wolf shrinkage on perfectly correlated features like Woodbury."""
+    x = np.repeat([0.0, 2.0, 10.0, 12.0], [5, 4, 7, 8]).astype(np.float32)
+    X = np.column_stack([x, x])
+    model = Fissure(device="cpu").fit(X)
+    assert model.n_clusters_ == 2
+    assert np.all(np.isfinite(model.labels_))
