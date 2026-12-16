@@ -4,6 +4,11 @@
 
 **Zero-Tuning Multiscale Statistical-Flow Hierarchical Clustering for Single-Cell and High-Dimensional Data**
 
+https://github.com/user-attachments/assets/eb591444-1c54-4f03-8ede-07876bb745b8
+
+*FISSURE v0.1.0 — Twenty-five in a crowd (4:49 explainer; [full 1080p60 master MP4](https://github.com/openevidence/fissure/releases/download/v0.4.1/FISSURE_explainer_1080p60.mp4)).*
+
+
 FISSURE is a zero-tuning-knob replacement for Leiden and Louvain clustering. Instead of optimizing a flat modularity objective with an arbitrary, hand-tuned `resolution` scalar, FISSURE constructs a complete deterministic bottom-up binary hierarchy via reciprocal-best-neighbor symmetric normalized conductance on a canonical local-shell affinity graph, and certifies every candidate cluster merge on a held-out sample split using one unified exact finite-sample 3-interval binomial unimodality test.
 
 ### What's New in v0.4.1 (All-Scale Permutation Invariance & Hardening)
