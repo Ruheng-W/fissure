@@ -11,6 +11,7 @@ from scipy.cluster.hierarchy import fcluster
 
 from ._graph import (
     build_exact_flow_tree,
+    build_fermat_cost_graph,
     build_median_shell_graph,
     canonical_k_graph,
     canonical_row_order,
@@ -18,8 +19,9 @@ from ._graph import (
 )
 from ._knn import query_knn, resolve_device
 from ._stats import (
+    GeodesicWorkspace,
     eval_s2_valley_pval,
-    fiedler_central_tube_arclength,
+    fermat_principal_curve_arclength,
     fit_s1_valley_triple,
     schaefer_strimmer_fisher_axis,
 )
@@ -38,8 +40,9 @@ def _build_certified_linkage(
 ) -> np.ndarray:
     """
     Build a strictly monotone SciPy-compatible (K - 1, 4) linkage matrix over the K certified
-    leaf clusters via greedy symmetric normalized affinity (with Ward-weighted centroid fallback
-    for disconnected clusters), ensuring `cut(k)` returns exactly k clusters for every 1 <= k <= K.
+    leaf clusters via greedy Paris modularity-resolution linkage gamma*(A, B) = V*W/(v_A*v_B)
+    (with Ward-weighted centroid fallback for disconnected clusters), ensuring `cut(k)` returns
+    exactly k clusters for every 1 <= k <= K.
     """
     if K <= 1:
         return np.empty((0, 4), dtype=np.float64)
@@ -49,6 +52,7 @@ def _build_certified_linkage(
     W_c = (R @ W_full @ R.T).toarray()
     np.fill_diagonal(W_c, 0.0)
     vol = np.bincount(labels, weights=deg, minlength=K).astype(np.float64)
+    tot_vol = float(vol.sum())
     sz = np.bincount(labels, minlength=K).astype(np.int64)
     sums = np.zeros((K, D), dtype=np.float64)
     np.add.at(sums, labels, X.astype(np.float64))
@@ -65,14 +69,18 @@ def _build_certified_linkage(
         act = np.where(active)[0]
         W_sub = W_c[np.ix_(act, act)]
         v_sub = vol[act]
-        S_sub = W_sub / np.maximum(np.sqrt(v_sub[:, None] * v_sub[None, :]), 1e-12)
+        if tot_vol > 0.0:
+            denom = v_sub[:, None] * v_sub[None, :]
+            S_sub = np.where(denom > 0.0, (tot_vol * W_sub) / np.maximum(denom, 1e-300), -1.0)
+        else:
+            S_sub = np.full_like(W_sub, -1.0)
         np.fill_diagonal(S_sub, -1.0)
         fb = int(np.argmax(S_sub))
         ia_l, ib_l = fb // len(act), fb % len(act)
         best_sc = float(S_sub[ia_l, ib_l])
         a, b = int(act[ia_l]), int(act[ib_l])
         if best_sc > 0.0:
-            raw_h = -math.log(max(min(best_sc, 1.0), 1e-12))
+            raw_h = math.log1p(1.0 / max(best_sc, 1e-300))
             h = max(last_height + eps_step, raw_h)
         else:
             C_sub = cents[act]
@@ -85,7 +93,7 @@ def _build_certified_linkage(
             fb2 = int(np.argmin(ward_d))
             ia_l, ib_l = fb2 // len(act), fb2 % len(act)
             a, b = int(act[ia_l]), int(act[ib_l])
-            raw_h = max(math.log(1e12), float(ward_d[ia_l, ib_l]))
+            raw_h = max(last_height, math.log1p(1e12)) + float(ward_d[ia_l, ib_l])
             h = max(last_height + eps_step, raw_h)
 
         if a > b:
@@ -186,10 +194,11 @@ class Fissure:
     FISSURE: Zero-tuning multiscale statistical-flow hierarchical clustering.
 
     Constructs a deterministic canonical local-shell affinity graph on S1, builds a complete
-    mutual-best-neighbor symmetric-conductance binary tree over all S1 nodes, and certifies
-    every cluster boundary on held-out S2 using ONE unified exact finite-sample 3-interval
-    binomial valley test along both the closed-form Schäfer-Strimmer Fisher discriminant and
-    the Coifman-Lafon Fiedler intrinsic arc-length coordinate.
+    exact Paris modularity-resolution binary hierarchy over all S1 nodes via Nearest-Neighbor
+    Chain, and certifies every cluster boundary on held-out S2 using ONE unified exact
+    finite-sample 3-interval binomial valley test along both the closed-form Schäfer-Strimmer
+    Fisher discriminant and the Fermat-geodesic-initialized Hastie-Stuetzle principal-curve
+    arc-length coordinate.
 
     Zero dataset-specific clustering knobs (no user-facing resolution, min_cluster_size, or bandwidth).
 
@@ -239,12 +248,16 @@ class Fissure:
         s1_idx = np.sort(perm_rank[:half]).astype(np.int32)
         s2_idx = np.sort(perm_rank[half:]).astype(np.int32)
         X1, X2 = X32[s1_idx], X32[s2_idx]
-        N1, N2 = len(s1_idx), len(s2_idx)
+        N1 = len(s1_idx)
 
-        # 2. Canonical local-shell graph on S1 + exact mutual-best-neighbor symmetric-conductance tree
+        # 2. Canonical local-shell graph on S1 + exact Paris modularity-resolution hierarchy
         k_g = canonical_k_graph(N1)
-        W1, _, _, _, _ = build_median_shell_graph(X1, k_graph=k_g, device=dev)
+        W1, _, _, _, tau2_1 = build_median_shell_graph(X1, k_graph=k_g, device=dev)
+        C1 = build_fermat_cost_graph(W1, X1, tau2_1)
         merges = build_exact_flow_tree(W1, X1)
+        geo_ws = GeodesicWorkspace(N1, int(C1.nnz))
+        X1_64 = np.ascontiguousarray(X1, dtype=np.float64)
+        X2_64 = np.ascontiguousarray(X2, dtype=np.float64)
 
         # 3. Frozen S2 -> S1 1-NN assignment map (zero S2 -> S1 feedback)
         s2_knn, _ = query_knn(X1, X2, k=1, device=dev)
@@ -287,8 +300,9 @@ class Fissure:
             every candidate merge across all cluster sizes and dimensions:
               1. Fit closed-form Schäfer-Strimmer Fisher axis w* strictly on S1.
               2. Evaluate exact S1-frozen 3-interval Binomial Valley p-value p_lin on held-out S2.
-              3. Evaluate the identical exact S1-frozen 3-interval Binomial Valley p-value p_arc on
-                 the Coifman-Lafon Fiedler intrinsic arc-length coordinate interpolated to S2.
+              3. If connected in W1[A_1 U B_1], evaluate the identical 3-interval Binomial Valley
+                 p-value p_arc along the central quartile tube of the Fermat-geodesic-initialized
+                 Hastie-Stuetzle principal curve fitted strictly on S1 and projected onto S2.
               4. Certify separation iff max(p_lin, p_arc) <= alpha.
             """
             nonlocal n_tested
@@ -302,32 +316,31 @@ class Fissure:
             )
             if w is None:
                 return False
-            z1_a = X1[ia1].astype(np.float64) @ w
-            z1_b = X1[ib1].astype(np.float64) @ w
+            z1_a = X1_64[ia1] @ w
+            z1_b = X1_64[ib1] @ w
             if float(np.median(z1_b)) < float(np.median(z1_a)):
                 w = -w
                 z1_a, z1_b = -z1_a, -z1_b
             q_lin = fit_s1_valley_triple(z1_a, z1_b)
             if q_lin is None:
                 return False
-            z2_lin = np.sort(
-                np.concatenate([X2[ia2].astype(np.float64) @ w, X2[ib2].astype(np.float64) @ w])
-            )
+            z2_lin = np.sort(np.concatenate([X2_64[ia2] @ w, X2_64[ib2] @ w]))
             p_lin = eval_s2_valley_pval(z2_lin, q_lin)
             if p_lin > alpha:
                 return False
 
-            idx1_cat = np.concatenate([ia1, ib1])
-            idx2_cat = np.concatenate([ia2, ib2])
-            W1_sub = W1[idx1_cat][:, idx1_cat].tocsr()
-            s1_a, s1_b, s2_tube = fiedler_central_tube_arclength(
-                W1_sub, X1[idx1_cat], na1, X2[idx2_cat], w
-            )
+            X2_sub64 = np.ascontiguousarray(X2_64[np.concatenate([ia2, ib2])], dtype=np.float64)
+            arc = fermat_principal_curve_arclength(W1, C1, X1_64, ia1, ib1, X2_sub64, geo_ws)
+            if arc is None:
+                return True
+            s1_a, s1_b, s2_tube = arc
+            if len(s1_a) < 3 or len(s1_b) < 3:
+                return False
             if float(np.median(s1_b)) < float(np.median(s1_a)):
                 s1_a, s1_b, s2_tube = -s1_a, -s1_b, -s2_tube
             q_s = fit_s1_valley_triple(s1_a, s1_b)
             p_s = eval_s2_valley_pval(np.sort(s2_tube), q_s)
-            return max(p_lin, p_s) <= alpha
+            return p_s <= alpha
 
         def get1(cl: List[int]) -> np.ndarray:
             if len(cl) == 1:
@@ -407,7 +420,11 @@ class Fissure:
         W_full, _, _, rho_f, tau2_f = build_median_shell_graph(X32, k_graph=k_full, device=dev)
         if K > 1:
             deg_f = np.asarray(W_full.sum(axis=1)).ravel()
-            P_f = sp.diags(np.where(deg_f > 1e-15, 1.0 / np.maximum(deg_f, 1e-15), 0.0)) @ W_full
+            iso = deg_f <= 1e-15
+            inv_d = np.where(iso, 0.0, 1.0 / np.maximum(deg_f, 1e-15))
+            P_f = sp.diags(inv_d) @ W_full
+            if np.any(iso):
+                P_f = (P_f + sp.diags(iso.astype(np.float64))).tocsr()
             if K <= 512:
                 Y = np.zeros((N, K), dtype=np.float32)
                 Y[np.arange(N), labels_full] = 1.0
@@ -479,8 +496,6 @@ class Fissure:
             self._k_ref = k_ref
             self._is_megascale = False
         else:
-            # Megascale memory/runtime path: canonically order rows BEFORE Voronoi seeding so
-            # clustering is strictly row-permutation-invariant at all scales (including N > 150k).
             canon_ord = canonical_row_order(Xc)
             Xc_ord = np.ascontiguousarray(Xc[canon_ord], dtype=np.float32)
             n_micro = 65_536
@@ -578,7 +593,7 @@ class Fissure:
         expon = np.maximum(0.0, d2 - (rho_q * rho_q)[:, None]) / (
             2.0 * tau2_q[:, None]
         ) + np.maximum(0.0, d2 - rho_nb * rho_nb) / (2.0 * tau2_nb)
-        w = np.exp(-np.minimum(expon, 50.0))
+        w = np.where(expon <= 50.0, np.exp(-np.minimum(expon, 50.0)), 0.0)
 
         probs = np.zeros((Nq, K), dtype=np.float64)
         nb_lbls = self._labels_ref[idx]
@@ -591,7 +606,6 @@ class Fissure:
             row_sums[zero_rows, 0] = 1.0
         probs /= row_sums
 
-        # Dimensionless out-of-distribution novelty score (exact ratio of excess d2 to reference local shell tau2)
         d_nb1 = np.maximum(0.0, d2[:, 0] - rho_nb[:, 0] ** 2)
         novelty = np.sqrt(d_nb1 / np.maximum(tau2_nb[:, 0], 1e-12))
         return probs.astype(np.float32), novelty.astype(np.float32)

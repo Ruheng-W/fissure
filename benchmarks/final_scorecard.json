@@ -3,43 +3,43 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.712,
+      "time_s": 0.583,
       "null_pass": true
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.601,
+      "time_s": 0.499,
       "null_pass": true
     },
     "null_student_t_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.879,
+      "time_s": 0.475,
       "null_pass": true
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.646,
+      "time_s": 0.643,
       "null_pass": true
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.662,
+      "time_s": 0.675,
       "null_pass": true
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.558,
+      "time_s": 0.553,
       "null_pass": true
     },
     "rare_extreme_50k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 7.388,
+      "time_s": 2.701,
       "ari": 0.0,
       "nmi": 0.0,
       "rare_f1": 0.0024,
@@ -49,7 +49,7 @@
     "multiscale_imbalanced_40k": {
       "k_pred": 23,
       "noise_frac": 0.0,
-      "time_s": 3.106,
+      "time_s": 2.551,
       "ari": 0.9972,
       "nmi": 0.9975,
       "rare_f1": 0.7614
@@ -57,161 +57,161 @@
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 4.868,
+      "time_s": 3.875,
       "ari": 1.0,
       "nmi": 1.0
     },
     "hydra_22k": {
       "k_pred": 13,
       "noise_frac": 0.0,
-      "time_s": 3.192,
-      "ari": 0.3543,
-      "nmi": 0.6797,
-      "rare_f1": 0.2388
+      "time_s": 1.808,
+      "ari": 0.3765,
+      "nmi": 0.6869,
+      "rare_f1": 0.1992
     },
     "immune_33k": {
       "k_pred": 23,
       "noise_frac": 0.0,
-      "time_s": 4.292,
-      "ari": 0.3395,
-      "nmi": 0.615,
-      "rare_f1": 0.4016
+      "time_s": 2.74,
+      "ari": 0.3461,
+      "nmi": 0.6195,
+      "rare_f1": 0.2029
     },
     "heart_60k": {
       "k_pred": 30,
       "noise_frac": 0.0,
-      "time_s": 10.453,
-      "ari": 0.1064,
-      "nmi": 0.5628,
-      "rare_f1": 0.2049
+      "time_s": 6.091,
+      "ari": 0.1056,
+      "nmi": 0.5577,
+      "rare_f1": 0.2118
     },
     "mnist_70k": {
       "k_pred": 11,
       "noise_frac": 0.0,
-      "time_s": 8.728,
-      "ari": 0.7983,
-      "nmi": 0.8582
+      "time_s": 5.17,
+      "ari": 0.9131,
+      "nmi": 0.9096
     },
     "fmnist_70k": {
-      "k_pred": 11,
+      "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 8.479,
-      "ari": 0.4191,
-      "nmi": 0.5955
+      "time_s": 5.035,
+      "ari": 0.3811,
+      "nmi": 0.6088
     }
   },
   "dev_fissure_cpu": {
     "null_iso_gauss_10k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 1.548,
+      "time_s": 2.649,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 1.279,
+      "time_s": 2.199,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "null_student_t_10k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 1.598,
+      "time_s": 2.266,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 0.69,
+      "time_s": 0.642,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 1.349,
+      "time_s": 2.398,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 1.256,
+      "time_s": 3.674,
       "null_pass": true,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "rare_extreme_50k": {
       "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 21.83,
+      "time_s": 45.324,
       "ari": 0.0,
       "nmi": 0.0,
       "rare_f1": 0.0024,
       "giant_dom": 1.0,
+      "noise_frac": 0.0,
       "giant_splits": 1,
       "gpu_cpu_ari": 1.0
     },
     "multiscale_imbalanced_40k": {
       "k_pred": 23,
-      "noise_frac": 0.0,
-      "time_s": 12.874,
+      "time_s": 33.182,
       "ari": 0.9972,
       "nmi": 0.9975,
       "rare_f1": 0.7614,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "hierarchical_tree_30k": {
       "k_pred": 60,
-      "noise_frac": 0.0,
-      "time_s": 11.044,
+      "time_s": 19.097,
       "ari": 1.0,
       "nmi": 1.0,
+      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "hydra_22k": {
       "k_pred": 13,
+      "time_s": 8.755,
+      "ari": 0.3765,
+      "nmi": 0.6869,
+      "rare_f1": 0.1992,
       "noise_frac": 0.0,
-      "time_s": 6.662,
-      "ari": 0.3543,
-      "nmi": 0.6797,
-      "rare_f1": 0.2388,
       "gpu_cpu_ari": 1.0
     },
     "immune_33k": {
       "k_pred": 23,
+      "time_s": 14.882,
+      "ari": 0.3461,
+      "nmi": 0.6195,
+      "rare_f1": 0.2029,
       "noise_frac": 0.0,
-      "time_s": 11.719,
-      "ari": 0.3395,
-      "nmi": 0.615,
-      "rare_f1": 0.4016,
       "gpu_cpu_ari": 1.0
     },
     "heart_60k": {
       "k_pred": 30,
+      "time_s": 36.813,
+      "ari": 0.0872,
+      "nmi": 0.5542,
+      "rare_f1": 0.2118,
       "noise_frac": 0.0,
-      "time_s": 30.396,
-      "ari": 0.1064,
-      "nmi": 0.5628,
-      "rare_f1": 0.2049,
-      "gpu_cpu_ari": 1.0
+      "gpu_cpu_ari": 0.8937
     },
     "mnist_70k": {
       "k_pred": 11,
+      "time_s": 41.862,
+      "ari": 0.9131,
+      "nmi": 0.9096,
       "noise_frac": 0.0,
-      "time_s": 33.7,
-      "ari": 0.7983,
-      "nmi": 0.8582,
       "gpu_cpu_ari": 1.0
     },
     "fmnist_70k": {
-      "k_pred": 11,
+      "k_pred": 10,
+      "time_s": 41.704,
+      "ari": 0.3811,
+      "nmi": 0.6088,
       "noise_frac": 0.0,
-      "time_s": 33.736,
-      "ari": 0.4191,
-      "nmi": 0.5955,
       "gpu_cpu_ari": 1.0
     }
   },
@@ -241,30 +241,30 @@
     "hydra_22k": {
       "row_perm_ari": 1.0,
       "ref_mutated": false,
-      "self_predict_agreement": 0.9999,
+      "self_predict_agreement": 1.0,
       "n_train": 17392,
       "n_query_in_dist": 4348,
       "n_query_ood": 967,
-      "train_ari": 0.4068,
-      "test_in_dist_ari": 0.39,
-      "test_in_dist_nmi": 0.7167,
-      "ood_novelty_auroc": 0.9015,
-      "predict_time_s": 0.0081,
-      "predict_cells_per_s": 534285
+      "train_ari": 0.3419,
+      "test_in_dist_ari": 0.3529,
+      "test_in_dist_nmi": 0.65,
+      "ood_novelty_auroc": 0.8935,
+      "predict_time_s": 0.008,
+      "predict_cells_per_s": 543862
     },
     "mnist_70k": {
       "row_perm_ari": 1.0,
       "ref_mutated": false,
-      "self_predict_agreement": 0.999,
+      "self_predict_agreement": 0.9994,
       "n_train": 44841,
       "n_query_in_dist": 11211,
       "n_query_ood": 13948,
-      "train_ari": 0.9189,
-      "test_in_dist_ari": 0.9268,
-      "test_in_dist_nmi": 0.9283,
-      "ood_novelty_auroc": 0.8783,
-      "predict_time_s": 0.026,
-      "predict_cells_per_s": 431484
+      "train_ari": 0.9353,
+      "test_in_dist_ari": 0.936,
+      "test_in_dist_nmi": 0.9272,
+      "ood_novelty_auroc": 0.88,
+      "predict_time_s": 0.0278,
+      "predict_cells_per_s": 403431
     }
   },
   "blind_holdout": {
@@ -276,7 +276,7 @@
         "fissure_gpu": {
           "k_pred": 2,
           "noise_frac": 0.0,
-          "time_s": 0.208,
+          "time_s": 0.234,
           "ari": 0.355,
           "nmi": 0.5155,
           "rare_f1": 0.0428
@@ -284,7 +284,7 @@
         "fissure_cpu": {
           "k_pred": 2,
           "noise_frac": 0.0,
-          "time_s": 0.239,
+          "time_s": 0.315,
           "ari": 0.355,
           "nmi": 0.5155,
           "rare_f1": 0.0428,
@@ -364,18 +364,18 @@
         "fissure_gpu": {
           "k_pred": 2,
           "noise_frac": 0.0,
-          "time_s": 0.187,
-          "ari": 0.1342,
-          "nmi": 0.3444,
-          "rare_f1": 0.018
+          "time_s": 0.253,
+          "ari": 0.1309,
+          "nmi": 0.3453,
+          "rare_f1": 0.0179
         },
         "fissure_cpu": {
           "k_pred": 2,
           "noise_frac": 0.0,
-          "time_s": 0.218,
-          "ari": 0.1342,
-          "nmi": 0.3444,
-          "rare_f1": 0.018,
+          "time_s": 0.363,
+          "ari": 0.1309,
+          "nmi": 0.3453,
+          "rare_f1": 0.0179,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -450,20 +450,20 @@
       "true_K": 14,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 22,
+          "k_pred": 19,
           "noise_frac": 0.0,
-          "time_s": 2.237,
-          "ari": 0.392,
-          "nmi": 0.6446,
-          "rare_f1": 0.0444
+          "time_s": 1.767,
+          "ari": 0.4068,
+          "nmi": 0.6551,
+          "rare_f1": 0.065
         },
         "fissure_cpu": {
-          "k_pred": 22,
+          "k_pred": 19,
           "noise_frac": 0.0,
-          "time_s": 4.631,
-          "ari": 0.392,
-          "nmi": 0.6446,
-          "rare_f1": 0.0444,
+          "time_s": 4.823,
+          "ari": 0.4068,
+          "nmi": 0.6551,
+          "rare_f1": 0.065,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -538,20 +538,20 @@
       "true_K": 17,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 26,
+          "k_pred": 25,
           "noise_frac": 0.0,
-          "time_s": 4.043,
-          "ari": 0.4187,
-          "nmi": 0.7112,
-          "rare_f1": 0.0261
+          "time_s": 2.746,
+          "ari": 0.4106,
+          "nmi": 0.6981,
+          "rare_f1": 0.0263
         },
         "fissure_cpu": {
-          "k_pred": 26,
+          "k_pred": 25,
           "noise_frac": 0.0,
-          "time_s": 11.164,
-          "ari": 0.4187,
-          "nmi": 0.7112,
-          "rare_f1": 0.0261,
+          "time_s": 13.713,
+          "ari": 0.4106,
+          "nmi": 0.6981,
+          "rare_f1": 0.0263,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -627,49 +627,163 @@
       "D": 32,
       "k_pred": 1,
       "null_pass": true,
-      "time_s": 13.7,
-      "peak_vram_gb": 4.32
+      "time_s": 9.43,
+      "peak_vram_gb": 4.36
     },
     "atlas_1M_20cls_rare": {
       "N": 1000000,
       "D": 32,
       "true_K": 20,
-      "k_pred": 19,
-      "ari": 0.9994,
-      "rare_0.05pct_f1": 0.0114,
-      "rare_0.05pct_8seeds": "0/8",
-      "time_s": 10.05,
-      "peak_vram_gb": 4.32,
-      "runs_3_bit_identical": true
+      "k_pred": 20,
+      "ari": 1.0,
+      "rare_0.05pct_f1": 1.0,
+      "runs_3_bit_identical": true,
+      "time_s": 9.1,
+      "peak_vram_gb": 4.36,
+      "seed": 77
     },
     "atlas_10M_20cls_rare": {
       "N": 10000000,
       "D": 32,
       "true_K": 20,
-      "k_pred": 19,
-      "ari": 0.9988,
-      "rare_0.05pct_f1": 0.0053,
-      "time_s": 52.14,
-      "peak_vram_gb": 4.32
+      "k_pred": 20,
+      "ari": 1.0,
+      "rare_0.05pct_f1": 1.0,
+      "time_s": 63.75,
+      "peak_vram_gb": 4.36,
+      "seed": 77
     }
   },
-  "version": "0.4.1",
+  "version": "0.6.0",
   "adversarial_multiseed": {
     "swiss_roll_15k_pub_12seeds": "11/12",
     "smooth_traj_10k_pub_12seeds": "12/12",
-    "uniform_sheet_10k_pub_12seeds": "8/12",
-    "swiss_roll_15k_pub_24fresh": "23/24",
+    "uniform_sheet_10k_param_12seeds": "9/12",
+    "swiss_roll_15k_pub_24fresh": "21/24",
     "smooth_traj_10k_pub_24fresh": "24/24",
-    "uniform_sheet_10k_pub_24fresh": "12/24",
-    "gauss_2d_20k": "7/8",
-    "cauchy_5d_2k": "20/20",
-    "cauchy_5d_10k": "10/10",
-    "banana_2d_3k": "20/20",
-    "ring_10d_2k": "0/5",
+    "uniform_sheet_10k_param_24fresh": "17/24",
+    "uniform_sheet_10k_area_20seeds": "20/20",
+    "uniform_sheet_10k_area_40seeds": "38/40",
+    "gauss_2d_20k_40seeds": "39/40",
+    "gauss_3d_20k_40seeds": "40/40",
+    "cauchy_5d_2k_20seeds": "20/20",
+    "cauchy_5d_10k_10seeds": "10/10",
+    "aniso_t2_50d_10k_10seeds": "10/10",
+    "banana_2d_3k_20seeds": "20/20",
+    "ring_10d_2k_20seeds": "20/20",
+    "ring_2d_2k_20seeds": "20/20",
     "extended_null_families": "8/8",
     "bimodal_2d_6k_8sigma": "10/10",
     "bimodal_3d_12k_8sigma": "10/10",
     "bimodal_10d_8sigma": "10/10",
-    "bimodal_50d_5sigma": "10/10"
+    "bimodal_50d_5sigma": "10/10",
+    "pigeonhole_1000sigma": {
+      "5000_vs_16": 1,
+      "5000_vs_20": 2,
+      "5000_vs_24": 2,
+      "5000_vs_30": 2,
+      "5000_vs_36": 2,
+      "5000_vs_44": 2,
+      "5000_vs_50": 2,
+      "20000_vs_24": 2,
+      "20000_vs_30": 2,
+      "20000_vs_36": 2,
+      "20000_vs_44": 2,
+      "20000_vs_50": 2
+    },
+    "imbalanced_5000_vs_50": {
+      "sep_5.0": 1,
+      "sep_6.0": 1,
+      "sep_6.5": 1,
+      "sep_7.0": 1,
+      "sep_8.0": 1
+    }
+  },
+  "subsample_stability_99pct_10x": {
+    "pbmc3k": {
+      "med_ari": 0.5799,
+      "min_ari": 0.3554,
+      "max_ari": 0.5831,
+      "ks": [
+        2,
+        3,
+        3,
+        2,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ]
+    },
+    "human_pancreas": {
+      "med_ari": 0.4109,
+      "min_ari": 0.3684,
+      "max_ari": 0.4306,
+      "ks": [
+        17,
+        18,
+        21,
+        16,
+        22,
+        21,
+        19,
+        20,
+        20,
+        20
+      ]
+    },
+    "hydra_22k": {
+      "med_ari": 0.3346,
+      "min_ari": 0.2855,
+      "max_ari": 0.4103,
+      "ks": [
+        10,
+        8,
+        10,
+        13,
+        9,
+        9,
+        13,
+        9,
+        13,
+        11
+      ]
+    },
+    "heart_60k": {
+      "med_ari": 0.0895,
+      "min_ari": 0.0774,
+      "max_ari": 0.1216,
+      "ks": [
+        29,
+        32,
+        28,
+        29,
+        32,
+        27,
+        30,
+        28,
+        30,
+        28
+      ]
+    },
+    "mnist_70k": {
+      "med_ari": 0.7336,
+      "min_ari": 0.6748,
+      "max_ari": 0.876,
+      "ks": [
+        8,
+        10,
+        10,
+        9,
+        8,
+        8,
+        12,
+        13,
+        7,
+        9
+      ]
+    }
   }
 }

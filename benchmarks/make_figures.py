@@ -169,7 +169,7 @@ def plate1(D, SC, BL, out):
     if "swiss_roll_15k_pub_24fresh" in adv:
         ms_note = (
             f"\n24 fresh seeds (K=1): Swiss {adv['swiss_roll_15k_pub_24fresh']},\n"
-            f"traj {adv['smooth_traj_10k_pub_24fresh']}, sheet {adv['uniform_sheet_10k_pub_24fresh']}"
+            f"traj {adv['smooth_traj_10k_pub_24fresh']}, sheet {adv.get('uniform_sheet_10k_param_24fresh', adv.get('uniform_sheet_10k_pub_24fresh', ''))}"
         )
     axC.text(-3.2, nr + 0.25,
              "Number: clusters reported (truth is 1)\nGrey %: points left unassigned\n\u2013 : not run at this size" + ms_note,

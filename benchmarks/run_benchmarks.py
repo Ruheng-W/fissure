@@ -71,8 +71,24 @@ def generate_synthetic_suite(seed: int = 42):
     Xt += rng.standard_normal((10000, 50)).astype(np.float32) * 0.25
     datasets["null_smooth_traj_10k"] = (Xt, np.zeros(10000, dtype=np.int32))
 
-    u = rng.uniform(-1.0, 1.0, size=10000)
-    v = rng.uniform(-1.0, 1.0, size=10000)
+    # Exact Riemannian area-uniform sampling on the saddle sheet via sqrt(det g) rejection.
+    # (Uniform (u, v) in parameter space induces a 1.61x surface-density valley at u = 0
+    #  between Jacobian modes at u = +/-0.5 because det(g) = 9 * (9 + z_u^2 + z_v^2).)
+    max_jac = float(np.sqrt(9.0 * (9.0 + (1.2 * np.pi) ** 2 + (0.6 * np.pi) ** 2)))
+    us, vs, tot_s = [], [], 0
+    while tot_s < 10000:
+        bs = max(4096, (10000 - tot_s) * 2)
+        uc = rng.uniform(-1.0, 1.0, size=bs)
+        vc = rng.uniform(-1.0, 1.0, size=bs)
+        zu = 1.2 * np.pi * np.cos(np.pi * uc) * np.cos(0.5 * np.pi * vc)
+        zv = -0.6 * np.pi * np.sin(np.pi * uc) * np.sin(0.5 * np.pi * vc)
+        jac = np.sqrt(9.0 * (9.0 + zu * zu + zv * zv))
+        acc = rng.uniform(0.0, max_jac, size=bs) < jac
+        us.append(uc[acc])
+        vs.append(vc[acc])
+        tot_s += int(acc.sum())
+    u = np.concatenate(us)[:10000]
+    v = np.concatenate(vs)[:10000]
     Xs = np.zeros((10000, 50), dtype=np.float32)
     Xs[:, 0], Xs[:, 1] = 3.0 * u, 3.0 * v
     Xs[:, 2] = 1.2 * np.sin(np.pi * u) * np.cos(0.5 * np.pi * v)

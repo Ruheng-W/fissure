@@ -1,4 +1,4 @@
-"""Unified statistical valley inference and isometric central-tube Fiedler arc-length for FISSURE."""
+"""Unified statistical valley inference and Fermat-geodesic principal-curve arc-length for FISSURE."""
 
 from __future__ import annotations
 
@@ -8,18 +8,7 @@ from typing import Optional, Tuple
 import numpy as np
 import scipy.sparse as sp
 from numba import njit
-from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import LinearOperator, eigsh
 from scipy.stats import binom
-
-
-def _deterministic_v0(n: int) -> np.ndarray:
-    """Deterministic unit-norm starting vector for ARPACK eigsh (guarantees bit-identical runs)."""
-    t = np.linspace(0.0, math.pi, n, dtype=np.float64)
-    v0 = np.cos(t) + 0.37 * np.cos(2.0 * t)
-    v0 -= v0.mean()
-    nv = float(np.linalg.norm(v0))
-    return v0 / nv if nv > 1e-12 else np.ones(n, dtype=np.float64) / math.sqrt(float(n))
 
 
 @njit(cache=True)
@@ -39,6 +28,7 @@ def _select_s1_valley_triple_nb(
     cnts_r: np.ndarray,
     ma: float,
     mb: float,
+    tol: float,
 ) -> Tuple[bool, float, float, float, float]:
     """
     Strictly on S1: select the single 3-interval valley triple (a, b, c, d) with
@@ -54,15 +44,15 @@ def _select_s1_valley_triple_nb(
     found = False
     for ib in range(nq):
         vb = vals[ib]
-        if vb < ma - 1e-12 or vb >= mb - 1e-12:
+        if vb < ma - tol or vb >= mb - tol:
             continue
         kb = cnts_l[ib]
         for ic in range(ib + 1, nq):
             vc = vals[ic]
-            if vc <= ma + 1e-12 or vc > mb + 1e-12:
+            if vc <= ma + tol or vc > mb + tol:
                 continue
             Lm = vc - vb
-            if Lm <= 1e-12:
+            if Lm <= tol:
                 continue
             kc = cnts_l[ic]
             n_m = kc - kb
@@ -75,10 +65,10 @@ def _select_s1_valley_triple_nb(
             ok_L = False
             for ia in range(ib):
                 va = vals[ia]
-                if va > ma + 1e-12:
+                if va > ma + tol:
                     break
                 La = vb - va
-                if La <= 1e-12:
+                if La <= tol:
                     continue
                 n_l = kb - cnts_l[ia]
                 if n_l < 3:
@@ -100,10 +90,10 @@ def _select_s1_valley_triple_nb(
             ok_R = False
             for id_ in range(ic + 1, nq):
                 vd = vals[id_]
-                if vd < mb - 1e-12:
+                if vd < mb - tol:
                     continue
                 Ld = vd - vc
-                if Ld <= 1e-12:
+                if Ld <= tol:
                     continue
                 n_r = cnts_r[id_] - kc
                 if n_r < 3:
@@ -131,24 +121,34 @@ def _select_s1_valley_triple_nb(
     return found, ba, bb, bc, bd
 
 
+_Q_VALLEY_GRID = np.array([0.001, 0.005, 0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98, 0.995, 0.999])
+
+
 def fit_s1_valley_triple(
     z1_a: np.ndarray, z1_b: np.ndarray
 ) -> Optional[Tuple[float, float, float, float]]:
-    """Fit the single optimal 3-interval valley (a, b, c, d) strictly on S1."""
+    """Fit the single optimal 3-interval valley (a, b, c, d) strictly on S1 (scale-invariant)."""
+    if len(z1_a) < 3 or len(z1_b) < 3:
+        return None
     ma = float(np.median(z1_a))
     mb = float(np.median(z1_b))
     if mb <= ma:
         return None
     z1 = np.sort(np.concatenate([z1_a, z1_b]))
-    q_grid = np.array([0.001, 0.005, 0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98, 0.995, 0.999])
     vals = np.unique(
-        np.concatenate([np.quantile(z1_a, q_grid), np.quantile(z1_b, q_grid), np.linspace(ma, mb, 19)])
+        np.concatenate(
+            [np.quantile(z1_a, _Q_VALLEY_GRID), np.quantile(z1_b, _Q_VALLEY_GRID), np.linspace(ma, mb, 19)]
+        )
     )
     if len(vals) < 4:
         return None
+    span = float(vals[-1] - vals[0])
+    if span <= 0.0:
+        return None
+    tol = span * 1e-12
     cnts_l = np.searchsorted(z1, vals, side="left").astype(np.int64)
     cnts_r = np.searchsorted(z1, vals, side="right").astype(np.int64)
-    ok, a, b, c, d = _select_s1_valley_triple_nb(vals, cnts_l, cnts_r, ma, mb)
+    ok, a, b, c, d = _select_s1_valley_triple_nb(vals, cnts_l, cnts_r, ma, mb, tol)
     return (a, b, c, d) if ok else None
 
 
@@ -215,15 +215,13 @@ def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[
     diff_std = diff / sd
 
     if n < D:
-        # Exact algebraic Woodbury dual: O(n^2 D + n^3) instead of O(D^3), bit-accurate to ~1e-13!
-        G = Z @ Z.T  # (n, n)
+        G = Z @ Z.T
         diag_c = np.mean(Z * Z, axis=0)
         sum_c_all2 = float(np.sum(G * G)) / float(n * n)
         sum_c_diag2 = float(np.sum(diag_c * diag_c))
         denom = max(sum_c_all2 - sum_c_diag2, 0.0)
         z_row_n2 = np.sum(Z * Z, axis=1)
         z_row_n4 = np.sum((Z * Z) ** 2, axis=1)
-        # sum_{p!=q} mean_i(z_{ip}^2 z_{iq}^2) = mean_i((sum_p z_{ip}^2)^2 - sum_p z_{ip}^4)
         sum_z2z2_off = float(np.mean(z_row_n2 * z_row_n2 - z_row_n4))
         sum_v_off = (sum_z2z2_off - denom) / float(max(n - 1, 1))
         lam = 1.0 if denom <= 1e-15 else min(max(sum_v_off / denom, 0.0), 1.0)
@@ -255,156 +253,455 @@ def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[
     return w / nw
 
 
-def fiedler_central_tube_arclength(
-    W1_sub: sp.csr_matrix,
-    X1_sub: np.ndarray,
-    na1: int,
-    X2_sub: np.ndarray,
-    w_axis: np.ndarray,
-    q_tube: float = 0.25,
+@njit(cache=True)
+def _heap_push(hk: np.ndarray, hv: np.ndarray, size: int, key: float, val: int) -> int:
+    i = size
+    hk[i] = key
+    hv[i] = val
+    while i > 0:
+        p = (i - 1) >> 1
+        if hk[i] < hk[p] or (hk[i] == hk[p] and hv[i] < hv[p]):
+            tk = hk[p]
+            tv = hv[p]
+            hk[p] = hk[i]
+            hv[p] = hv[i]
+            hk[i] = tk
+            hv[i] = tv
+            i = p
+        else:
+            break
+    return size + 1
+
+
+@njit(cache=True)
+def _heap_pop(hk: np.ndarray, hv: np.ndarray, size: int) -> Tuple[float, int, int]:
+    rk = hk[0]
+    rv = hv[0]
+    size -= 1
+    if size > 0:
+        hk[0] = hk[size]
+        hv[0] = hv[size]
+        i = 0
+        while True:
+            l = (i << 1) + 1
+            if l >= size:
+                break
+            r = l + 1
+            sm = l
+            if r < size and (hk[r] < hk[l] or (hk[r] == hk[l] and hv[r] < hv[l])):
+                sm = r
+            if hk[sm] < hk[i] or (hk[sm] == hk[i] and hv[sm] < hv[i]):
+                tk = hk[i]
+                tv = hv[i]
+                hk[i] = hk[sm]
+                hv[i] = hv[sm]
+                hk[sm] = tk
+                hv[sm] = tv
+                i = sm
+            else:
+                break
+    return rk, rv, size
+
+
+@njit(cache=True)
+def _bidir_dijkstra_sub_nb(
+    src: int,
+    dst: int,
+    ia1: np.ndarray,
+    ib1: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    sub_stamp: np.ndarray,
+    dist_f: np.ndarray,
+    dist_b: np.ndarray,
+    par_f: np.ndarray,
+    par_b: np.ndarray,
+    stamp_f: np.ndarray,
+    stamp_b: np.ndarray,
+    hk_f: np.ndarray,
+    hv_f: np.ndarray,
+    hk_b: np.ndarray,
+    hv_b: np.ndarray,
+    stamp_arr: np.ndarray,
+) -> np.ndarray:
+    """
+    Exact deterministic bidirectional Dijkstra shortest path restricted to the induced subgraph
+    ia1 union ib1 using timestamped preallocated workspace (zero CSR slicing or heap allocation).
+    Returns global S1 vertex indices [src, ..., dst], or empty array if disconnected.
+    """
+    st_a = stamp_arr[0] + 1
+    st_b = st_a + 1
+    stamp_arr[0] = st_b
+    for i in range(len(ia1)):
+        sub_stamp[ia1[i]] = st_a
+    for i in range(len(ib1)):
+        sub_stamp[ib1[i]] = st_b
+
+    # Fast check for any positive-weight cross-edge between ia1 and ib1
+    has_cross = False
+    if len(ia1) <= len(ib1):
+        for i in range(len(ia1)):
+            u = ia1[i]
+            for e in range(indptr[u], indptr[u + 1]):
+                if sub_stamp[indices[e]] == st_b:
+                    has_cross = True
+                    break
+            if has_cross:
+                break
+    else:
+        for i in range(len(ib1)):
+            u = ib1[i]
+            for e in range(indptr[u], indptr[u + 1]):
+                if sub_stamp[indices[e]] == st_a:
+                    has_cross = True
+                    break
+            if has_cross:
+                break
+    if not has_cross:
+        return np.empty(0, dtype=np.int32)
+
+    if src == dst:
+        out = np.empty(1, dtype=np.int32)
+        out[0] = src
+        return out
+
+    stamp_f[src] = st_a
+    dist_f[src] = 0.0
+    par_f[src] = -1
+    stamp_b[dst] = st_a
+    dist_b[dst] = 0.0
+    par_b[dst] = -1
+
+    sz_f = _heap_push(hk_f, hv_f, 0, 0.0, src)
+    sz_b = _heap_push(hk_b, hv_b, 0, 0.0, dst)
+    best_d = np.inf
+    meet = -1
+
+    while sz_f > 0 and sz_b > 0:
+        if hk_f[0] + hk_b[0] >= best_d:
+            break
+        if hk_f[0] <= hk_b[0]:
+            du, u, sz_f = _heap_pop(hk_f, hv_f, sz_f)
+            if du > dist_f[u]:
+                continue
+            for e in range(indptr[u], indptr[u + 1]):
+                v = indices[e]
+                sv = sub_stamp[v]
+                if sv != st_a and sv != st_b:
+                    continue
+                nd = du + data[e]
+                if stamp_f[v] != st_a or nd < dist_f[v] or (nd == dist_f[v] and du < nd and u < par_f[v]):
+                    stamp_f[v] = st_a
+                    dist_f[v] = nd
+                    par_f[v] = u
+                    sz_f = _heap_push(hk_f, hv_f, sz_f, nd, v)
+                    if stamp_b[v] == st_a:
+                        tot = nd + dist_b[v]
+                        if tot < best_d or (tot == best_d and v < meet):
+                            best_d = tot
+                            meet = v
+        else:
+            du, u, sz_b = _heap_pop(hk_b, hv_b, sz_b)
+            if du > dist_b[u]:
+                continue
+            for e in range(indptr[u], indptr[u + 1]):
+                v = indices[e]
+                sv = sub_stamp[v]
+                if sv != st_a and sv != st_b:
+                    continue
+                nd = du + data[e]
+                if stamp_b[v] != st_a or nd < dist_b[v] or (nd == dist_b[v] and du < nd and u < par_b[v]):
+                    stamp_b[v] = st_a
+                    dist_b[v] = nd
+                    par_b[v] = u
+                    sz_b = _heap_push(hk_b, hv_b, sz_b, nd, v)
+                    if stamp_f[v] == st_a:
+                        tot = dist_f[v] + nd
+                        if tot < best_d or (tot == best_d and v < meet):
+                            best_d = tot
+                            meet = v
+
+    if meet < 0 or not math.isfinite(best_d):
+        return np.empty(0, dtype=np.int32)
+
+    len_f = 0
+    cur = meet
+    while cur != -1:
+        len_f += 1
+        cur = par_f[cur]
+    len_b = 0
+    cur = par_b[meet]
+    while cur != -1:
+        len_b += 1
+        cur = par_b[cur]
+
+    path = np.empty(len_f + len_b, dtype=np.int32)
+    cur = meet
+    idx = len_f - 1
+    while cur != -1:
+        path[idx] = cur
+        cur = par_f[cur]
+        idx -= 1
+    cur = par_b[meet]
+    idx = len_f
+    while cur != -1:
+        path[idx] = cur
+        cur = par_b[cur]
+        idx += 1
+    return path
+
+
+@njit(cache=True)
+def _project_polyline_nb(
+    X: np.ndarray, knots: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Exact isometric quartile central-tube arc-length projection along the Coifman-Lafon
-    Fiedler principal curve, evaluated identically across all connected pairs of any size.
-
-    0. Disconnected pairs (zero cross-edges in W1_sub) return the linear Fisher projection directly.
-    1. Solves the exact Fiedler vector phi_2 of symmetric normalized adjacency
-       A_sym = D^{-1/2} W D^{-1/2} via dense eigh (n <= 140) or analytically deflated
-       Lanczos eigsh (k=1, tol=1e-6, orthogonalized against u_1 = sqrt(deg)/||sqrt(deg)||),
-       eliminating ARPACK misconvergence on near-degenerate weakly bridged clusters.
-    2. Traces K <= 21 equal-count knots ordered by phi_2, removes degenerate coincident
-       knots, and projects S1 and held-out S2 onto the unclamped Euclidean polyline gamma(s)
-       (zero conformal stretching, zero endpoint clamping pile-up).
-    3. Restricts the 1D density check to the S1-frozen central quartile tube
-       r_perp(x) <= quantile(r_perp(S1), q_tube), eliminating 2D/3D sheet cross-sectional
-       dumbbell artifacts while keeping true cluster cores intact.
+    Project rows of X onto the unclamped-end-ray Euclidean polyline defined by `knots`.
+    Returns (s [n], r_perp [n], s_knots [K]).
     """
-    m1, D = X1_sub.shape
-    if W1_sub[:na1, na1:].nnz == 0:
-        z1 = X1_sub.astype(np.float64) @ w_axis
-        z2 = X2_sub.astype(np.float64) @ w_axis
-        return z1[:na1], z1[na1:], z2
+    n, D = X.shape
+    K = knots.shape[0]
+    n_seg = K - 1
+    segs = np.empty((n_seg, D), dtype=np.float64)
+    seg_l = np.empty(n_seg, dtype=np.float64)
+    seg_l2 = np.empty(n_seg, dtype=np.float64)
+    s_knots = np.empty(K, dtype=np.float64)
+    s_knots[0] = 0.0
+    for k in range(n_seg):
+        l2 = 0.0
+        for d in range(D):
+            sd = knots[k + 1, d] - knots[k, d]
+            segs[k, d] = sd
+            l2 += sd * sd
+        seg_l2[k] = l2
+        sl = math.sqrt(l2)
+        seg_l[k] = sl
+        s_knots[k + 1] = s_knots[k] + sl
 
-    nc, comp = connected_components(W1_sub, directed=False)
-    if nc > 1:
-        cnts = np.bincount(comp)
-        lcc = np.where(comp == int(np.argmax(cnts)))[0]
-        if len(lcc) < 8:
-            z1 = X1_sub.astype(np.float64) @ w_axis
-            z2 = X2_sub.astype(np.float64) @ w_axis
-            return z1[:na1], z1[na1:], z2
-        W_use = W1_sub[lcc][:, lcc].tocsr()
-    else:
-        lcc = np.arange(m1, dtype=np.int32)
-        W_use = W1_sub
+    s_out = np.empty(n, dtype=np.float64)
+    r_out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        best_d2 = np.inf
+        best_s = 0.0
+        for k in range(n_seg):
+            dot = 0.0
+            for d in range(D):
+                dot += (X[i, d] - knots[k, d]) * segs[k, d]
+            t = dot / seg_l2[k]
+            if n_seg == 1:
+                pass
+            elif k == 0:
+                if t > 1.0:
+                    t = 1.0
+            elif k == n_seg - 1:
+                if t < 0.0:
+                    t = 0.0
+            else:
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+            d2 = 0.0
+            for d in range(D):
+                res = (X[i, d] - knots[k, d]) - t * segs[k, d]
+                d2 += res * res
+            if d2 < best_d2:
+                best_d2 = d2
+                best_s = s_knots[k] + t * seg_l[k]
+        s_out[i] = best_s
+        r_out[i] = math.sqrt(max(best_d2, 0.0))
+    return s_out, r_out, s_knots
 
-    n_lcc = len(lcc)
-    deg = np.asarray(W_use.sum(axis=1)).ravel()
-    d_is = np.where(deg > 1e-15, 1.0 / np.sqrt(np.maximum(deg, 1e-15)), 0.0)
-    A_sym = sp.diags(d_is) @ W_use @ sp.diags(d_is)
-    A_sym = 0.5 * (A_sym + A_sym.T)
 
-    if n_lcc <= 140:
-        _, evecs = np.linalg.eigh(A_sym.toarray())
-        phi_lcc = d_is * evecs[:, -2]
-    else:
-        # Exact analytical deflation of trivial eigenvector u1 = sqrt(deg)/||sqrt(deg)||
-        u1 = np.sqrt(np.maximum(deg, 0.0))
-        nu1 = float(np.linalg.norm(u1))
-        if nu1 > 1e-15:
-            u1 /= nu1
-
-        def mv(v: np.ndarray) -> np.ndarray:
-            v_orth = v - u1 * float(np.dot(u1, v))
-            av = A_sym @ v_orth
-            return av - u1 * float(np.dot(u1, av))
-
-        op = LinearOperator((n_lcc, n_lcc), matvec=mv, dtype=np.float64)
-        v0 = _deterministic_v0(n_lcc)
-        v0 = v0 - u1 * float(np.dot(u1, v0))
-        nv0 = float(np.linalg.norm(v0))
-        if nv0 > 1e-12:
-            v0 /= nv0
-        _, evecs = eigsh(op, k=1, which="LA", v0=v0, tol=1e-6, maxiter=2000)
-        phi_lcc = d_is * evecs[:, 0]
-
-    if n_lcc == m1:
-        phi = phi_lcc
-    else:
-        z_lin = X1_sub.astype(np.float64) @ w_axis
-        if float(np.std(z_lin[lcc])) > 1e-12 and float(np.std(phi_lcc)) > 1e-12:
-            if float(np.corrcoef(z_lin[lcc], phi_lcc)[0, 1]) < 0.0:
-                phi_lcc = -phi_lcc
-        phi = np.empty(m1, dtype=np.float64)
-        phi[lcc] = phi_lcc
-        p_med = float(np.median(phi_lcc))
-        p_sd = max(float(np.std(phi_lcc)), 1e-12)
-        z_med = float(np.median(z_lin[lcc]))
-        z_sd = max(float(np.std(z_lin[lcc])), 1e-12)
-        mask_out = np.ones(m1, dtype=bool)
-        mask_out[lcc] = False
-        phi[mask_out] = p_med + (z_lin[mask_out] - z_med) * (p_sd / z_sd)
-
-    if float(np.median(phi[na1:])) < float(np.median(phi[:na1])):
-        phi = -phi
-
-    K = min(21, max(4, int(math.sqrt(max(m1, 16)) / 2.0)))
-    K = min(K, max(3, m1 // 4))
-    ord1 = np.argsort(phi, kind="mergesort")
-    edges = np.linspace(0, m1, K + 1, dtype=np.int32)
-    knots = np.empty((K, D), dtype=np.float64)
-    for k in range(K):
-        knots[k] = X1_sub[ord1[edges[k] : edges[k + 1]]].mean(axis=0, dtype=np.float64)
-
+def _dedup_knots(knots: np.ndarray) -> Optional[np.ndarray]:
+    """Drop degenerate near-coincident interior knots while always preserving both endpoints."""
+    K = len(knots)
+    if K < 2:
+        return None
     seg_l = np.linalg.norm(knots[1:] - knots[:-1], axis=1)
     total_l = float(np.sum(seg_l))
-    if total_l <= 1e-12:
-        z1 = X1_sub.astype(np.float64) @ w_axis
-        z2 = X2_sub.astype(np.float64) @ w_axis
-        return z1[:na1], z1[na1:], z2
-
-    keep_k = [0]
+    if total_l <= 0.0:
+        return None
     min_seg = 1e-3 * total_l / float(K)
-    for k in range(1, K):
-        if float(np.linalg.norm(knots[k] - knots[keep_k[-1]])) > min_seg:
-            keep_k.append(k)
-    if len(keep_k) < 2:
-        z1 = X1_sub.astype(np.float64) @ w_axis
-        z2 = X2_sub.astype(np.float64) @ w_axis
-        return z1[:na1], z1[na1:], z2
+    keep = [0]
+    for k in range(1, K - 1):
+        if float(np.linalg.norm(knots[k] - knots[keep[-1]])) > min_seg:
+            keep.append(k)
+    if float(np.linalg.norm(knots[-1] - knots[keep[-1]])) <= min_seg and len(keep) > 1:
+        keep[-1] = K - 1
+    else:
+        keep.append(K - 1)
+    if len(keep) < 2:
+        return None
+    out = np.ascontiguousarray(knots[keep], dtype=np.float64)
+    if float(np.min(np.linalg.norm(out[1:] - out[:-1], axis=1))) <= 0.0:
+        return None
+    return out
 
-    knots = knots[keep_k]
-    K_eff = len(knots)
-    segs = knots[1:] - knots[:-1]
-    seg_l = np.linalg.norm(segs, axis=1)
-    seg_l2 = seg_l * seg_l
-    s_knots = np.concatenate([[0.0], np.cumsum(seg_l)])
 
-    def proj_poly(X_in: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        X64 = X_in.astype(np.float64)
-        n_in = len(X64)
-        best_d2 = np.full(n_in, np.inf, dtype=np.float64)
-        best_s = np.zeros(n_in, dtype=np.float64)
-        for k in range(K_eff - 1):
-            diff = X64 - knots[k][None, :]
-            t_raw = (diff @ segs[k]) / seg_l2[k]
-            if K_eff == 2:
-                t = t_raw
-            elif k == 0:
-                t = np.minimum(t_raw, 1.0)
-            elif k == K_eff - 2:
-                t = np.maximum(t_raw, 0.0)
+class GeodesicWorkspace:
+    """Reusable preallocated scratch buffers for bidirectional Dijkstra on a fixed S1 graph."""
+
+    def __init__(self, n_nodes: int, nnz: int) -> None:
+        heap_cap = max(int(nnz) + 4, 2 * n_nodes + 4)
+        self.sub_stamp = np.zeros(n_nodes, dtype=np.int64)
+        self.dist_f = np.empty(n_nodes, dtype=np.float64)
+        self.dist_b = np.empty(n_nodes, dtype=np.float64)
+        self.par_f = np.empty(n_nodes, dtype=np.int32)
+        self.par_b = np.empty(n_nodes, dtype=np.int32)
+        self.stamp_f = np.zeros(n_nodes, dtype=np.int64)
+        self.stamp_b = np.zeros(n_nodes, dtype=np.int64)
+        self.hk_f = np.empty(heap_cap, dtype=np.float64)
+        self.hv_f = np.empty(heap_cap, dtype=np.int32)
+        self.hk_b = np.empty(heap_cap, dtype=np.float64)
+        self.hv_b = np.empty(heap_cap, dtype=np.int32)
+        self.stamp_arr = np.zeros(1, dtype=np.int64)
+
+
+def fermat_principal_curve_arclength(
+    W1: sp.csr_matrix,
+    C1: sp.csr_matrix,
+    X1_64: np.ndarray,
+    ia1: np.ndarray,
+    ib1: np.ndarray,
+    X2_sub64: np.ndarray,
+    ws: GeodesicWorkspace,
+    q_tube: float = 0.25,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Isometric central-tube arc-length projection along a Fermat-geodesic-initialized
+    Hastie-Stuetzle (1989) principal curve, evaluated identically across all connected pairs.
+
+    1. Picks canonical centroid-nearest points (sample medoids) x_A in A_1 and x_B in B_1 (tie-break by S1 index).
+    2. Traces the exact shortest Fermat geodesic (edge cost d_uv^2, alpha = 2) on the induced
+       subgraph W1[A_1 U B_1] via bidirectional Dijkstra. Returns None if disconnected (caller
+       certifies directly along the Fisher axis w*).
+    3. Denoises interior vertices via W1-weighted subgraph averaging (pinning x_A in A_1 and
+       x_B in B_1), applies 4 passes of endpoint-pinned 1D Laplacian smoothing, and resamples
+       K <= 21 knots at equal Euclidean arc length (eliminating equal-count knot erasure on
+       imbalanced pairs and 2-to-1 spectral folding on closed loops).
+    4. Runs 2 iterations of Hastie-Stuetzle (1989) principal-curve refinement over the median
+       inner tube (r_perp <= max(q_0.50(r_A), q_0.50(r_B))), pulling knots to local cross-section
+       centroids while keeping the two endpoint knots confined to their own side's bin mean (when >= 3 points) and preserving single-arc topology.
+    5. Restricts the 1D density check to the S1-frozen central quartile tube
+       r_perp(x) <= max(q_0.25(r_A), q_0.25(r_B)) on the unclamped Euclidean polyline.
+    """
+    na1 = len(ia1)
+    nb1 = len(ib1)
+    m1 = na1 + nb1
+    D = X1_64.shape[1]
+
+    Xa = X1_64[ia1]
+    Xb = X1_64[ib1]
+    mu_a = Xa.mean(axis=0)
+    mu_b = Xb.mean(axis=0)
+    da = Xa - mu_a[None, :]
+    db = Xb - mu_b[None, :]
+    src = int(ia1[int(np.lexsort((ia1, np.einsum("ij,ij->i", da, da)))[0])])
+    dst = int(ib1[int(np.lexsort((ib1, np.einsum("ij,ij->i", db, db)))[0])])
+
+    path = _bidir_dijkstra_sub_nb(
+        src, dst, ia1, ib1,
+        C1.indptr.astype(np.int32, copy=False),
+        C1.indices.astype(np.int32, copy=False),
+        C1.data,
+        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
+        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b,
+        ws.stamp_arr,
+    )
+    if len(path) < 2:
+        return None
+
+    # sub_stamp currently holds st_a for ia1 and st_b for ib1 from _bidir_dijkstra_sub_nb
+    st_b = int(ws.stamp_arr[0])
+    st_a = st_b - 1
+    sub_stamp = ws.sub_stamp
+    w_indptr = W1.indptr
+    w_indices = W1.indices
+    w_data = W1.data
+
+    mp = len(path)
+    pts = np.empty((mp, D), dtype=np.float64)
+    for j in range(mp):
+        v = int(path[j])
+        lo, hi = int(w_indptr[v]), int(w_indptr[v + 1])
+        acc = X1_64[v].copy()
+        wsum = 1.0
+        if hi > lo:
+            nbs = w_indices[lo:hi]
+            ws_v = w_data[lo:hi]
+            sv = sub_stamp[nbs]
+            if j == 0:
+                mask = sv == st_a
+            elif j == mp - 1:
+                mask = sv == st_b
             else:
-                t = np.clip(t_raw, 0.0, 1.0)
-            res = diff - t[:, None] * segs[k][None, :]
-            d2 = np.sum(res * res, axis=1)
-            s_cand = s_knots[k] + t * seg_l[k]
-            better = d2 < best_d2
-            best_d2[better] = d2[better]
-            best_s[better] = s_cand[better]
-        return best_s, np.sqrt(np.maximum(best_d2, 0.0))
+                mask = (sv == st_a) | (sv == st_b)
+            if np.any(mask):
+                acc += ws_v[mask] @ X1_64[nbs[mask]]
+                wsum += float(ws_v[mask].sum())
+        pts[j] = acc / wsum
 
-    s1, r1 = proj_poly(X1_sub)
-    s2, r2 = proj_poly(X2_sub)
+    if mp >= 3:
+        for _ in range(4):
+            nxt = pts.copy()
+            nxt[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+            pts = nxt
+
+    seg_l = np.linalg.norm(pts[1:] - pts[:-1], axis=1)
+    total_l = float(np.sum(seg_l))
+    if total_l <= 0.0:
+        return None
+    cum = np.concatenate([[0.0], np.cumsum(seg_l)])
+
+    K_res = min(21, max(2, mp))
+    s_tgt = np.linspace(0.0, total_l, K_res)
+    knots = np.empty((K_res, D), dtype=np.float64)
+    knots[0] = pts[0]
+    knots[-1] = pts[-1]
+    j = 0
+    for k in range(1, K_res - 1):
+        st = s_tgt[k]
+        while j < mp - 2 and cum[j + 1] < st:
+            j += 1
+        dl = cum[j + 1] - cum[j]
+        if dl > 0.0:
+            knots[k] = pts[j] + ((st - cum[j]) / dl) * (pts[j + 1] - pts[j])
+        else:
+            knots[k] = pts[j]
+
+    knots = _dedup_knots(knots)
+    if knots is None:
+        return None
+
+    X1_sub = np.ascontiguousarray(np.vstack([Xa, Xb]), dtype=np.float64)
+    is_a = np.zeros(m1, dtype=np.bool_)
+    is_a[:na1] = True
+
+    # Two iterations of Hastie-Stuetzle (1989) median-tube principal-curve refinement
+    for _ in range(2):
+        s1, r1, sk = _project_polyline_nb(X1_sub, knots)
+        r_loc = max(float(np.quantile(r1[:na1], 0.50)), float(np.quantile(r1[na1:], 0.50)))
+        in_r = r1 <= r_loc
+        K = len(knots)
+        new_k = knots.copy()
+        for k in range(K):
+            lo = -np.inf if k == 0 else 0.5 * (sk[k - 1] + sk[k])
+            hi = np.inf if k == K - 1 else 0.5 * (sk[k] + sk[k + 1])
+            mk = in_r & (s1 >= lo) & (s1 <= hi)
+            if k == 0:
+                mk &= is_a
+            elif k == K - 1:
+                mk &= ~is_a
+            if int(mk.sum()) >= 3:
+                new_k[k] = X1_sub[mk].mean(axis=0)
+        refined = _dedup_knots(new_k)
+        if refined is None:
+            break
+        knots = refined
+
+    s1, r1, _ = _project_polyline_nb(X1_sub, knots)
+    s2, r2, _ = _project_polyline_nb(X2_sub64, knots)
     r_thr = max(float(np.quantile(r1[:na1], q_tube)), float(np.quantile(r1[na1:], q_tube)))
     return s1[:na1][r1[:na1] <= r_thr], s1[na1:][r1[na1:] <= r_thr], s2[r2 <= r_thr]

@@ -292,3 +292,145 @@ def test_predict_rejects_sliced_anndata_reference():
     # Sliced reference retains uns["fissure"] from 200 cells while X has 100 rows; must fail loudly.
     with pytest.raises(ValueError, match="does not match fitted Fissure metadata"):
         tl.predict(adata[100:].copy(), adata[100:], device="cpu", copy=True)
+
+
+def test_pigeonhole_bridge_1000sigma_monotonicity():
+    """Dropping expon > 50 phantom edges prevents well-separated small clusters (<= k_g) from collapsing."""
+    for na, nbs in ((5000, (20, 24, 30, 44)), (20000, (24, 30, 36, 44))):
+        for nb in nbs:
+            rng = np.random.default_rng(7)
+            Xa = rng.standard_normal((na, 10)).astype(np.float32)
+            Xb = rng.standard_normal((nb, 10)).astype(np.float32)
+            Xb[:, 0] += 1000.0
+            m = Fissure(device="cpu").fit(np.vstack([Xa, Xb]))
+            assert m.n_clusters_ == 2, f"Expected K=2 for {na} vs {nb} at 1000sigma, got {m.n_clusters_}"
+
+
+def test_closed_loop_ring_null_calibration():
+    """Fermat-geodesic principal curve follows a single arc on closed loops (Ring S^1) instead of folding."""
+    for sd in (500, 501, 502, 503, 504):
+        rng = np.random.default_rng(sd)
+        th = rng.uniform(0.0, 2.0 * np.pi, size=2000)
+        X = np.zeros((2000, 10), dtype=np.float32)
+        X[:, 0] = 5.0 * np.cos(th)
+        X[:, 1] = 5.0 * np.sin(th)
+        X += rng.standard_normal((2000, 10)).astype(np.float32) * 0.25
+        assert Fissure(device="cpu").fit(X).n_clusters_ == 1
+
+
+def test_area_uniform_saddle_sheet_null_calibration():
+    """Exact Riemannian area-uniform (sqrt(det g) rejection-sampled) curved saddle sheet yields K=1."""
+    max_jac = float(np.sqrt(9.0 * (9.0 + (1.2 * np.pi) ** 2 + (0.6 * np.pi) ** 2)))
+    for sd in (100, 101, 102):
+        rng = np.random.default_rng(sd)
+        us, vs, tot = [], [], 0
+        while tot < 4000:
+            uc = rng.uniform(-1.0, 1.0, size=8192)
+            vc = rng.uniform(-1.0, 1.0, size=8192)
+            zu = 1.2 * np.pi * np.cos(np.pi * uc) * np.cos(0.5 * np.pi * vc)
+            zv = -0.6 * np.pi * np.sin(np.pi * uc) * np.sin(0.5 * np.pi * vc)
+            acc = rng.uniform(0.0, max_jac, size=8192) < np.sqrt(9.0 * (9.0 + zu * zu + zv * zv))
+            us.append(uc[acc])
+            vs.append(vc[acc])
+            tot += int(acc.sum())
+        u, v = np.concatenate(us)[:4000], np.concatenate(vs)[:4000]
+        X = np.zeros((4000, 50), dtype=np.float32)
+        X[:, 0], X[:, 1] = 3.0 * u, 3.0 * v
+        X[:, 2] = 1.2 * np.sin(np.pi * u) * np.cos(0.5 * np.pi * v)
+        X += rng.standard_normal((4000, 50)).astype(np.float32) * 0.2
+        assert Fissure(device="cpu").fit(X).n_clusters_ == 1
+
+
+def test_paris_nn_chain_matches_brute_force_greedy():
+    """Nearest-Neighbor Chain reproduces exact global-max Paris modularity-resolution merge heights."""
+    import scipy.sparse as sp
+    from fissure._graph import _paris_nn_chain_nb
+
+    rng = np.random.default_rng(123)
+    n = 60
+    M = rng.uniform(0.0, 1.0, (n, n)) * (rng.uniform(0.0, 1.0, (n, n)) < 0.2)
+    M = 0.5 * (M + M.T)
+    np.fill_diagonal(M, 0.0)
+    W = sp.csr_matrix(M)
+    vol = np.asarray(W.sum(axis=1)).ravel()
+    _, _, rs, _ = _paris_nn_chain_nb(n, W.indptr, W.indices, W.data, vol)
+
+    # Brute-force reference
+    A = M.copy()
+    v_ref = vol.copy()
+    act = np.ones(n, dtype=bool)
+    ref_sc = []
+    while True:
+        best_s = -1.0
+        bi = bj = -1
+        for i in range(n):
+            if not act[i] or v_ref[i] <= 0.0:
+                continue
+            for j in range(i + 1, n):
+                if not act[j] or v_ref[j] <= 0.0 or A[i, j] <= 0.0:
+                    continue
+                sc = A[i, j] / (v_ref[i] * v_ref[j])
+                if sc > best_s:
+                    best_s, bi, bj = sc, i, j
+        if best_s <= 0.0:
+            break
+        ref_sc.append(best_s)
+        A[bi] += A[bj]
+        A[:, bi] += A[:, bj]
+        A[bi, bi] = 0.0
+        v_ref[bi] += v_ref[bj]
+        act[bj] = False
+
+    assert len(rs) == len(ref_sc)
+    rs_s = np.sort(rs)[::-1]
+    rf_s = np.sort(ref_sc)[::-1]
+    assert np.allclose(rs_s, rf_s, rtol=1e-12, atol=1e-15)
+
+
+def test_bidir_dijkstra_absorbed_edge_cost_no_cycle():
+    """Floating-point-absorbed edge costs (du + c == du) cannot create equal-distance parent cycles."""
+    import scipy.sparse as sp
+    from fissure._stats import GeodesicWorkspace, _bidir_dijkstra_sub_nb
+
+    G = sp.csr_matrix(
+        (
+            np.array([2.0, 2.0, 1e-17, 1e-17, 2.0, 2.0, 2.0, 2.0], dtype=np.float64),
+            (np.array([4, 3, 3, 2, 2, 1, 1, 0]), np.array([3, 4, 2, 3, 1, 2, 0, 1])),
+        ),
+        shape=(5, 5),
+    )
+    ws = GeodesicWorkspace(5, G.nnz)
+    p1 = _bidir_dijkstra_sub_nb(
+        4, 0, np.array([4, 3, 2], dtype=np.int32), np.array([1, 0], dtype=np.int32),
+        G.indptr.astype(np.int32), G.indices.astype(np.int32), G.data,
+        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
+        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b, ws.stamp_arr,
+    )
+    assert p1.tolist() == [4, 3, 2, 1, 0]
+
+    p2 = _bidir_dijkstra_sub_nb(
+        0, 4, np.array([0, 1], dtype=np.int32), np.array([2, 3, 4], dtype=np.int32),
+        G.indptr.astype(np.int32), G.indices.astype(np.int32), G.data,
+        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
+        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b, ws.stamp_arr,
+    )
+    assert p2.tolist() == [0, 1, 2, 3, 4]
+
+
+def test_duplicate_and_integer_lattice_rows_terminate():
+    """FISSURE terminates cleanly on rounded integer-lattice inputs and duplicated-row scale-gap inputs."""
+    rng = np.random.default_rng(0)
+    U = np.vstack([
+        rng.normal(0.0, 3.0, (6000, 2)),
+        rng.normal(0.0, 3.0, (6000, 2)) + np.array([18.0, 0.0]),
+    ])
+    m_lat = Fissure(device="cpu").fit(np.round(U).astype(np.float32))
+    assert m_lat.n_clusters_ >= 1 and len(m_lat.labels_) == 12000
+
+    # Duplicated rows with tight-cluster scale gap (2x repeated)
+    X_tight = rng.normal(0.0, 0.01, (2000, 5)) + np.array([0.0, 30.0, 0.0, 0.0, 0.0])
+    X_b1 = rng.normal(0.0, 1.0, (1000, 5))
+    X_b2 = rng.normal(0.0, 1.0, (1000, 5)) + np.array([5.0, 0.0, 0.0, 0.0, 0.0])
+    X_dup = np.repeat(np.vstack([X_tight, X_b1, X_b2]), 2, axis=0).astype(np.float32)
+    m_dup = Fissure(device="cpu").fit(X_dup)
+    assert m_dup.n_clusters_ >= 2 and len(m_dup.labels_) == len(X_dup)
