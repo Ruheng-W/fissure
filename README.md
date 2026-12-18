@@ -31,7 +31,7 @@ $$
 
 ## What's new in v0.6.0
 
-- **Phantom-edge removal:** tiny, well-separated clusters are no longer absorbed. The 1M- and 10M-cell rare-class atlases now resolve to K = 20, ARI 1.000, rare F1 1.000 (was K = 19).
+- **Phantom-edge removal:** tiny, well-separated clusters are no longer absorbed. On the 1M- and 10M-cell 20-class atlases (0.05% rarest group), recovery rises from 0/8 seeds in v0.4.1 to 7/8 seeds at 1M (K = 20, ARI 1.000, rare F1 1.000 on 7/8 seeds; K = 19 on 1/8 seeds where the 50/50 Voronoi centroid split drops one fold below the minimum size).
 - **Fermat-geodesic principal curve** replaces the spectral Fiedler vector: no ARPACK failures, and closed loops are fixed (10D ring 0/5 → 20/20).
 - **Exact Paris hierarchy** via a nearest-neighbor chain: 2D and 3D Gaussian null pass rates reach 39/40 and 40/40 at N = 20k.
 - **Real-data gains:** MNIST ARI 0.798 → 0.913, and warmed H100 runtimes are 1.22×–2.74× faster across nine 22k–70k datasets.
@@ -137,13 +137,14 @@ On `rare_extreme_50k`, FISSURE keeps the giant whole but merges the five rare po
 
 | Task | Result | Time | Memory |
 |---|---|---:|---:|
-| 1,000,000 × 32, 20 classes incl. 0.05% rare | K = 20, ARI 1.000, rare F1 1.000; 3/3 runs bit-identical | 9.10 s | 4.36 GB VRAM |
-| 10,000,000 × 32, 20 classes incl. 0.05% rare | K = 20, ARI 1.000, rare F1 1.000 | 63.75 s | 4.36 GB VRAM |
+| 1,000,000 × 32, 20 classes incl. 0.05% rare | K = 20, ARI 1.000, rare F1 1.000 on 7/8 seeds (K = 19, ARI 0.9995 on 1/8); 3/3 runs bit-identical | 9.10 s | 4.36 GB VRAM |
+| 10,000,000 × 32, 20 classes incl. 0.05% rare | K = 20, ARI 1.000, rare F1 1.000 (seed 77; 65k Voronoi boundary can merge to K = 19 on unlucky seeds/reductions) | 63.75 s | 4.36 GB VRAM |
 | `predict()` on MNIST, 11,211 unseen cells | 403,431 cells/s; test ARI 0.936; OOD AUROC 0.880 | 0.028 s | — |
 | `predict()` on Hydra, 4,348 unseen cells | 543,862 cells/s; test ARI 0.353; OOD AUROC 0.894 | 0.008 s | — |
 
 ## Limitations
 
+- **Megascale 0.05% boundary.** Above 150k rows, FISSURE coarsens to 65,536 centroids (~33 centroids for a 0.05% population), so recovery at 0.05% is 7/8 seeds across both unequal power-law and nearly-equal 19-group mixtures (merging to K = 19 whenever the 50/50 hash split puts fewer than 10 centroids in one fold).
 - **Connected extreme minorities stay merged.** A 50-cell cluster still connected to a large neighbor (e.g. `rare_extreme_50k`, the 15 megakaryocytes in `pbmc3k`) cannot reach significance under the exact binomial test, so FISSURE keeps the parent intact.
 - **Smooth continua are under-split.** FISSURE needs a held-out density valley, so differentiation continua stay together (`paul15`: K = 2, ARI 0.131 vs Leiden 0.365).
 - **Batch gaps become clusters.** On unintegrated multi-donor data (`human_pancreas`, `human_lung`, `immune_33k`), donor batches are certified as separate clusters. Integrate first.
