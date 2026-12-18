@@ -434,3 +434,47 @@ def test_duplicate_and_integer_lattice_rows_terminate():
     X_dup = np.repeat(np.vstack([X_tight, X_b1, X_b2]), 2, axis=0).astype(np.float32)
     m_dup = Fissure(device="cpu").fit(X_dup)
     assert m_dup.n_clusters_ >= 2 and len(m_dup.labels_) == len(X_dup)
+
+
+def test_cpu_voronoi_coarsen_bounded_memory_and_exact_lloyd():
+    """CPU megascale Voronoi coarsening stays memory-bounded (Python/NumPy heap) and matches exact Lloyd assignments."""
+    import tracemalloc
+    from scipy.spatial.distance import cdist
+    from fissure._core import _megascale_voronoi_coarsen
+
+    # 1. Exact 2-pass Lloyd + final assignment parity against brute-force float64 cdist
+    rng = np.random.default_rng(123)
+    X_small = rng.standard_normal((500, 8)).astype(np.float32)
+    M = 16
+    cents_got, inv_got = _megascale_voronoi_coarsen(X_small, n_micro=M, device="cpu")
+
+    seed_idx = np.linspace(0, len(X_small) - 1, M, dtype=np.int64)
+    cents_ref = X_small[seed_idx].astype(np.float64).copy()
+    for _ in range(2):
+        lbl = np.argmin(cdist(X_small.astype(np.float64), cents_ref), axis=1)
+        for j in range(M):
+            mask = lbl == j
+            if np.any(mask):
+                cents_ref[j] = X_small[mask].astype(np.float64).mean(axis=0)
+    lbl_ref = np.argmin(cdist(X_small.astype(np.float64), cents_ref), axis=1)
+    uniq_ref, inv_ref = np.unique(lbl_ref, return_inverse=True)
+    assert np.array_equal(inv_got, inv_ref)
+    assert np.allclose(cents_got, cents_ref[uniq_ref].astype(np.float32), rtol=1e-5, atol=1e-5)
+
+    # 2. Bounded Python/NumPy heap: (16384, 8) against M=4096 stays well below 128 MiB (main allocated ~1,074 MB)
+    X_mem = np.random.default_rng(0).standard_normal((16384, 8)).astype(np.float32)
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    base_bytes, _ = tracemalloc.get_traced_memory()
+    try:
+        c_mem, inv_mem = _megascale_voronoi_coarsen(X_mem, n_micro=4096, device="cpu")
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert len(c_mem) > 0 and len(inv_mem) == len(X_mem)
+    assert (peak_bytes - base_bytes) < 128 * 1024 * 1024, (
+        f"Peak traced memory delta too high: {(peak_bytes - base_bytes) / 1e6:.1f} MB"
+    )

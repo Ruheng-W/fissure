@@ -161,29 +161,35 @@ def _megascale_voronoi_coarsen(
         cents_np = centroids.cpu().numpy()
     else:
         seed_idx = np.linspace(0, N - 1, M, dtype=np.int64)
-        cents_np = np.ascontiguousarray(X[seed_idx], dtype=np.float32).copy()
+        cents_np = np.ascontiguousarray(X[seed_idx], dtype=np.float32)
         assign = np.empty(N, dtype=np.int32)
-        blk = 16384
+        blk = 1024
         for _ in range(2):
-            c_n2 = np.sum(cents_np * cents_np, axis=1)
+            c_n2 = np.einsum("ij,ij->i", cents_np, cents_np)
+            cT = np.ascontiguousarray(cents_np.T)
             new_sum = np.zeros((M, D), dtype=np.float64)
             new_cnt = np.zeros(M, dtype=np.int64)
             for s in range(0, N, blk):
                 e = min(s + blk, N)
-                xb = X[s:e]
-                d2 = np.sum(xb * xb, axis=1)[:, None] + c_n2[None, :] - 2.0 * (xb @ cents_np.T)
-                lbl = np.argmin(d2, axis=1).astype(np.int32)
+                xb = np.ascontiguousarray(X[s:e], dtype=np.float32)
+                scores = xb @ cT
+                scores *= -2.0
+                scores += c_n2[None, :]
+                lbl = np.argmin(scores, axis=1).astype(np.int32)
                 assign[s:e] = lbl
                 np.add.at(new_sum, lbl, xb.astype(np.float64))
                 np.add.at(new_cnt, lbl, 1)
             ne = new_cnt > 0
             cents_np[ne] = (new_sum[ne] / new_cnt[ne, None]).astype(np.float32)
-        c_n2 = np.sum(cents_np * cents_np, axis=1)
+        c_n2 = np.einsum("ij,ij->i", cents_np, cents_np)
+        cT = np.ascontiguousarray(cents_np.T)
         for s in range(0, N, blk):
             e = min(s + blk, N)
-            xb = X[s:e]
-            d2 = np.sum(xb * xb, axis=1)[:, None] + c_n2[None, :] - 2.0 * (xb @ cents_np.T)
-            assign[s:e] = np.argmin(d2, axis=1).astype(np.int32)
+            xb = np.ascontiguousarray(X[s:e], dtype=np.float32)
+            scores = xb @ cT
+            scores *= -2.0
+            scores += c_n2[None, :]
+            assign[s:e] = np.argmin(scores, axis=1).astype(np.int32)
 
     uniq, inv = np.unique(assign, return_inverse=True)
     return np.ascontiguousarray(cents_np[uniq], dtype=np.float32), inv.astype(np.int32)
