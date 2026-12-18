@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.0 (2026-12-18)
+
+- Community credit: thanks to `@birnayt` for PR #7 (merged ahead of v0.7.0) and PR #8; `v0.7.0` supersedes both directly (878 MB full CPU RSS at 150,001x16 via tiled quadrature; detached micro-clusters resolved cleanly without a `min_sz` floor).
+
+- **Single-equation diffusion-memory clustering (`3 J R P^2 B >= M`):** Replaced the 50/50 split valley test with the unified empirical-support quadrature, Markov-stability + conditional-information proposal search, and effective-resistance / coarea-perimeter / profile-support merge law documented in `METHOD.md`.
+- **Rare-population & real-atlas gains:** Resolves all 5/5 rare satellites on `rare_extreme_50k` (ARI 0.987, rare F1 0.982, 100% giant intact), mouse trachea ionocytes (F1 0.762 across 30/30 subsampled refits), PBMC3k megakaryocytes (rF1 0.929), lung ionocytes (rF1 0.804), exact 1.000 hierarchies, 8/8 seeds on unequal 1M 0.05% rare atlases (5.89 s, 0.20 GB VRAM), and 10M in 29.59 s (0.20 GB VRAM).
+- **Null hardening:** Evaluated continuous-chart persistence on each pair's own merged scatter (smooth density-gradient trajectories 190/192 and 46/48), weighted quotient witnesses by 1-step variance retention (8/8 tested skewed/heavy-tailed controls at 10k–200k K = 1; extreme Gamma(0.3), Gamma(0.5) at 200k × 50, or Weibull(0.7) at 200k × 50 can still split), and removed the regime-coupled compression proposal term (Student-t₃ 200k × 50 K = 1).
+- **Sparse matrices, CPU speed, parity & tradeoffs:** Direct `scipy.sparse` input support, faster CPU on 17/18 benchmarks (0.20× on Swiss roll to 14.0×), and 1.0000 CPU/GPU ARI parity across all 18 benchmarks. Tradeoffs vs. v0.6.0: GPU wall time is slower on 11/18 small/medium sets (MNIST 5.17 → 10.47 s), `predict()` is 120k–153k vs. 403k–544k cells/s, and retention weighting can merge low-separation (~4 sd) multi-group mixtures.
+
 ## v0.6.0 — Paris hierarchy, Fermat principal curves and phantom-edge removal
 
 - **Phantom-edge removal (`src/fissure/_graph.py`, `_core.py`):** Drops directed k-NN edges with exponent $e_{ij} > 50.0$ instead of clamping them to $e^{-50} \approx 1.93 \times 10^{-22} > 0$. Previously, any small cluster with |B₁| ≤ k_graph = ⌈2 ln N₁⌉ was forced by the pigeonhole principle to emit positive-weight phantom edges into its nearest neighbor even at $1{,}000\sigma$ separation, tripping the connected-pair curve branch and collapsing tiny clusters. Removing the phantom floor yields monotonic $K = 2$ recovery across all tested $1{,}000\sigma$ pairs above `min_sz` (5,000 vs 20..50 and 20,000 vs 24..50), resolves `atlas_1M_20cls_rare` and `atlas_10M_20cls_rare` to exact K = 20, ARI = 1.000, rare F1 = 1.000 (was K = 19, rare F1 0.0114 / 0.0053), and adds an absorbing self-loop for isolated vertices (deg <= 1e-15) in the 3-step harmonic boundary polish so they keep their assigned label.

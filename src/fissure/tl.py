@@ -7,27 +7,49 @@ from typing import Any, Optional
 import numpy as np
 
 from ._core import Fissure
-from ._graph import canonical_row_order
 from ._knn import resolve_device
 
 
-def _extract_matrix(adata: Any, use_rep: Optional[str] = None) -> np.ndarray:
-    """Extract dense float32 representation from an AnnData-like object without importing anndata."""
+def _representation(adata: Any, use_rep: Optional[str]) -> dict:
+    """Describe the matrix once; the same choice applies to future queries."""
     if use_rep is not None:
-        if use_rep == "X":
-            X = adata.X
-        elif hasattr(adata, "obsm") and use_rep in adata.obsm:
-            X = adata.obsm[use_rep]
-        else:
-            raise KeyError(f"Representation '{use_rep}' not found in adata.obsm.")
-    else:
-        if hasattr(adata, "obsm") and "X_pca" in adata.obsm:
-            X = adata.obsm["X_pca"]
-        else:
-            X = adata.X
-    if hasattr(X, "toarray"):
-        X = X.toarray()
-    return np.ascontiguousarray(np.asarray(X), dtype=np.float32)
+        return {"use_rep": use_rep}
+    params = getattr(adata, "uns", {}).get("neighbors", {}).get("params", {})
+    if params.get("layer") is not None:
+        return {"layer": params["layer"]}
+    rep = params.get("use_rep")
+    n_pcs = params.get("n_pcs")
+    if rep is None:
+        rep = "X_pca" if n_pcs != 0 and "X_pca" in getattr(adata, "obsm", {}) else "X"
+    source = {"use_rep": rep}
+    if rep != "X" and n_pcs is not None:
+        source["n_pcs"] = int(n_pcs)
+    return source
+
+
+def _extract_matrix(adata: Any, source: dict):
+    if "layer" in source:
+        return adata.layers[source["layer"]]
+    rep = source["use_rep"]
+    if rep == "X":
+        return adata.X
+    if rep not in getattr(adata, "obsm", {}):
+        raise KeyError(f"Representation '{rep}' not found in adata.obsm.")
+    x = adata.obsm[rep]
+    if "n_pcs" not in source:
+        return x
+    n = source["n_pcs"]
+    if not 0 < n <= x.shape[1]:
+        raise ValueError(f"Cannot select the first {n} components of '{rep}' with {x.shape[1]} columns.")
+    return x.iloc[:, :n] if hasattr(x, "iloc") else x[:, :n]
+
+
+def _categorical(values, n):
+    try:
+        import pandas as pd
+    except ImportError:
+        return values.astype(str)
+    return pd.Categorical.from_codes(values, categories=[str(i) for i in range(n)])
 
 
 def fissure(
@@ -39,7 +61,12 @@ def fissure(
     copy: bool = False,
 ) -> Optional[Any]:
     """
-    Drop-in replacement for ``sc.tl.leiden(adata)`` with zero resolution parameter.
+    Cluster an AnnData matrix without choosing a resolution.
+
+    An explicit ``use_rep`` selects ``X`` or an ``obsm`` entry in full.
+    Otherwise use the layer or embedding and component count recorded by
+    Scanpy's neighbors, then ``X_pca`` or ``X``. Fit a new graph from the
+    matrix; no Scanpy distances or connectivities enter the fit.
 
     Stores strictly HDF5/h5ad-serializable data:
       - ``adata.obs[key_added]``: categorical cluster labels (``"0"``, ``"1"``, ...)
@@ -47,23 +74,19 @@ def fissure(
         and compact frozen reference arrays needed for ``fissure.tl.predict()`` after ``write_h5ad()``.
     """
     target = adata.copy() if copy else adata
-    rep_used = use_rep or ("X_pca" if (hasattr(target, "obsm") and "X_pca" in target.obsm) else "X")
-    X = _extract_matrix(target, use_rep=rep_used)
+    source = _representation(target, use_rep)
+    X = _extract_matrix(target, source)
     model = Fissure(device=device).fit(X)
 
-    str_labels = np.array([str(int(c)) for c in model.labels_], dtype=object)
-    try:
-        import pandas as pd
-        cats = [str(c) for c in range(model.n_clusters_)]
-        target.obs[key_added] = pd.Categorical(str_labels, categories=cats)
-    except Exception:
-        target.obs[key_added] = str_labels
+    target.obs[key_added] = _categorical(model.labels_, model.n_clusters_)
 
     uns_payload = {
-        "params": {"device": str(device), "use_rep": str(rep_used)},
+        "params": {"device": str(device), **source},
         "n_clusters": int(model.n_clusters_),
         "linkage": np.asarray(model.linkage_, dtype=np.float64),
         "stats": {str(k): int(v) for k, v in model.stats_.items()},
+        "origin_ref": np.asarray(model._origin_, dtype=np.float64),
+        "scale_ref": model._scale_,
         "mean_ref": np.asarray(model._mean_, dtype=np.float64),
         "labels_ref": np.asarray(model._labels_ref, dtype=np.int32),
         "rho_ref": np.asarray(model._rho_ref, dtype=np.float64),
@@ -71,11 +94,59 @@ def fissure(
         "k_ref": int(model._k_ref),
         "is_megascale": bool(model._is_megascale),
     }
-    if model._is_megascale:
-        uns_payload["X_ref"] = np.asarray(model._X_ref, dtype=np.float32)
+    # Save the bounded reference itself, not a machine-dependent sort recipe.
+    uns_payload["X_ref"] = np.asarray(model._X_ref, dtype=np.float64)
+    uns_payload["counts_ref"] = model._counts_ref
 
     target.uns[key_added] = uns_payload
     return target if copy else None
+
+
+def _legacy_order(X: np.ndarray) -> np.ndarray:
+    """Read v0.4 references in the precise order used to serialize them.
+
+    Isolated for backwards compatibility only. New fits never run this
+    historical three-coordinate PCA (or its wide-table power iteration).
+    """
+    N, D = X.shape
+    if N <= 1:
+        return np.arange(N, dtype=np.int32)
+    X64 = X.astype(np.float64, copy=False)
+    mean = X64.mean(axis=0)
+    Xc = X64 - mean[None, :]
+    n_pcs = min(3, D)
+    if D <= 128:
+        cov = (Xc.T @ Xc) / float(max(N, 1))
+        evals, evecs = np.linalg.eigh(cov)
+        V = evecs[:, ::-1][:, :n_pcs].copy()
+    else:
+        V = np.zeros((D, n_pcs), dtype=np.float64)
+        for j in range(n_pcs):
+            v = np.cos(np.arange(1, D + 1, dtype=np.float64) * float(j + 1))
+            for k in range(j):
+                v -= np.dot(v, V[:, k]) * V[:, k]
+            nv = float(np.linalg.norm(v))
+            v = v / nv if nv > 1e-12 else np.eye(D, dtype=np.float64)[j]
+            for _ in range(12):
+                v = Xc.T @ (Xc @ v)
+                for k in range(j):
+                    v -= np.dot(v, V[:, k]) * V[:, k]
+                nv = float(np.linalg.norm(v))
+                if nv <= 1e-15:
+                    break
+                v /= nv
+            V[:, j] = v
+
+    for j in range(n_pcs):
+        col = V[:, j]
+        if col[int(np.argmax(np.abs(col)))] < 0.0:
+            V[:, j] = -col
+
+    proj = Xc @ V
+    # Deterministic lexicographic sort (primary = PC1, tie-breakers = PC2, PC3, norm^2)
+    n2 = np.sum(Xc * Xc, axis=1)
+    keys = [n2] + [proj[:, j] for j in range(n_pcs - 1, -1, -1)]
+    return np.lexsort(tuple(keys)).astype(np.int32)
 
 
 def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fissure:
@@ -91,27 +162,35 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     model.linkage_ = np.asarray(meta["linkage"], dtype=np.float64)
     model.stats_ = {str(k): int(v) for k, v in meta["stats"].items()}
     model._mean_ = np.asarray(meta["mean_ref"], dtype=np.float64)
+    model._origin_ = np.asarray(meta.get("origin_ref", np.zeros_like(model._mean_)))
+    model._scale_ = float(meta.get("scale_ref", 1.0))
     model._labels_ref = np.asarray(meta["labels_ref"], dtype=np.int32)
+    model._counts_ref = np.asarray(meta.get("counts_ref", np.ones(len(model._labels_ref))), dtype=np.int64)
     model._rho_ref = np.asarray(meta["rho_ref"], dtype=np.float64)
     model._tau2_ref = np.asarray(meta["tau2_ref"], dtype=np.float64)
     model._k_ref = int(meta["k_ref"])
     model._is_megascale = bool(meta["is_megascale"])
-    if model._is_megascale:
-        model._X_ref = np.ascontiguousarray(meta["X_ref"], dtype=np.float32)
-        model.labels_ = ref.obs[key_ref].astype(int).to_numpy(dtype=np.int32)
+    if "X_ref" in meta:
+        if len(ref.obs) != model.stats_.get("n_observations", len(ref.obs)):
+            raise ValueError("Reference AnnData shape does not match fitted Fissure metadata; refit this subset.")
+        model._X_ref = np.ascontiguousarray(meta["X_ref"], dtype=np.float64)
     else:
-        rep_ref = str(meta["params"]["use_rep"])
-        X_raw = _extract_matrix(ref, use_rep=rep_ref)
+        X_raw = _extract_matrix(ref, meta["params"])
+        if hasattr(X_raw, "toarray"):
+            X_raw = X_raw.toarray()
+        X_raw = np.asarray(X_raw, dtype=np.float64)
         if X_raw.shape[0] != len(model._labels_ref) or X_raw.shape[1] != model._mean_.shape[0]:
             raise ValueError(
                 f"Reference AnnData shape {X_raw.shape} does not match fitted Fissure metadata "
                 f"in uns[{key_ref!r}] ({len(model._labels_ref)}, {model._mean_.shape[0]}); "
                 "pass the full fitted reference or refit this subset."
             )
-        X_c = (X_raw.astype(np.float64) - model._mean_[None, :]).astype(np.float32)
-        canon_ord = canonical_row_order(X_c)
-        model._X_ref = np.ascontiguousarray(X_c[canon_ord], dtype=np.float32)
-        model.labels_ = ref.obs[key_ref].astype(int).to_numpy(dtype=np.int32)
+        # v0.4.x saved neither the small reference nor the row order.
+        X_c = (X_raw.astype(np.float32) - model._mean_).astype(np.float32)
+        canon_ord = _legacy_order(X_c)
+        model._X_ref = np.ascontiguousarray(X_c[canon_ord], dtype=np.float64)
+    # The display column in obs can be renamed, relabelled or removed.
+    # The stored assignments, not display strings, define the reference.
     return model
 
 
@@ -127,7 +206,10 @@ def predict(
     copy: bool = False,
 ) -> Optional[Any]:
     """
-    Online cluster transfer onto an unseen AnnData object (works before and after h5ad save/load).
+    Transfer labels from a fitted model or a saved AnnData reference.
+
+    An AnnData reference fixes the query matrix and component count unless
+    ``use_rep`` explicitly selects a different matrix in the same coordinates.
 
     Writes predicted labels to ``adata_new.obs[key_added]``, confidence (max normalized affinity) to
     ``adata_new.obs[f'{key_added}_confidence']``, and OOD novelty score to
@@ -136,26 +218,17 @@ def predict(
     target = adata_new.copy() if copy else adata_new
     model = _reconstruct_predictor(ref, key_ref=key_ref, device=device)
 
-    rep_q = use_rep
-    if rep_q is None and not isinstance(ref, Fissure) and key_ref in ref.uns:
-        rep_q = str(ref.uns[key_ref]["params"]["use_rep"])
-    X_new = _extract_matrix(target, use_rep=rep_q)
-    probs, novelty = model.predict_proba(X_new)
-    if n_clusters is not None and 1 <= n_clusters < model.n_clusters_:
-        pred = model.predict(X_new, n_clusters=n_clusters)
-        n_cats = n_clusters
+    if use_rep is None and not isinstance(ref, Fissure):
+        source = ref.uns[key_ref]["params"]
     else:
-        pred = np.argmax(probs, axis=1)
-        n_cats = model.n_clusters_
-    conf = np.max(probs, axis=1)
-
-    str_labels = np.array([str(int(c)) for c in pred], dtype=object)
-    try:
-        import pandas as pd
-        cats = [str(c) for c in range(n_cats)]
-        target.obs[key_added] = pd.Categorical(str_labels, categories=cats)
-    except Exception:
-        target.obs[key_added] = str_labels
+        source = _representation(target, use_rep)
+    X_new = _extract_matrix(target, source)
+    pred, conf, novelty = model._transfer(X_new, probabilities=False)
+    n_cats = model.n_clusters_
+    if n_clusters is not None:
+        pred = model._leaf_to_coarse_map(n_clusters)[pred]
+        n_cats = min(n_cats, n_clusters)
+    target.obs[key_added] = _categorical(pred, n_cats)
     target.obs[f"{key_added}_confidence"] = conf.astype(np.float32)
-    target.obs[f"{key_added}_novelty"] = novelty.astype(np.float32)
+    target.obs[f"{key_added}_novelty"] = novelty
     return target if copy else None

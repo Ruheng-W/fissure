@@ -69,10 +69,10 @@ def scatter_all(ax, xy, colors, s=1.0, alpha=0.8, seed=0):
     embed_frame(ax)
 
 
-def head(ax, name, color, sub):
+def head(ax, name, color, sub, fs=6.6):
     kw = dict(xy=(0, 1), xycoords="axes fraction", textcoords="offset points", va="bottom", annotation_clip=False)
     ax.annotate(name, xytext=(0, 13), fontsize=7.4, fontweight="bold", color=color, **kw)
-    ax.annotate(sub, xytext=(0, 3.5), fontsize=6.6, color=INK, **kw)
+    ax.annotate(sub, xytext=(0, 3.5), fontsize=fs, color=INK, **kw)
 
 
 def rnd(x, nd):
@@ -90,6 +90,38 @@ def f3(x):
 
 
 # ---------------------------------------------------------------- plate 1
+ADV_NAMES = {"traj": "trajectory", "line": "line", "ring": "ring", "cauchy": "Cauchy", "banana": "banana",
+             "swiss": "Swiss roll", "sheet": "sheet"}
+
+
+def multiseed_note(adv):
+    """Footnote for the extra structureless inputs, built from whatever keys the scorecard holds.
+
+    Keys with several seeds ("190/192") are listed one by one; single-run inputs ("1/1") are
+    counted together with the range of their sizes read from the key names.
+    """
+    import re
+    multi, single, sizes = [], [], []
+    for key, val in adv.items():
+        ok, tot = (int(v) for v in str(val).split("/"))
+        if tot > 1:
+            multi.append(f"{ADV_NAMES.get(key.split('_')[0], key.split('_')[0])} {ok}/{tot}")
+        else:
+            single.append(ok)
+            m = re.search(r"_(\d+)([kM])(?:_|$)", key)
+            if m:
+                sizes.append((int(m.group(1)) * (1000 if m.group(2) == "k" else 1000000), m.group(1) + m.group(2)))
+    lines = []
+    if multi:
+        lines.append("Fresh seeds giving 1 cluster: " + multi[0] + ",")
+        lines.append(", ".join(multi[1:]))
+    if single:
+        rng = f", {min(sizes)[1]}\u2013{max(sizes)[1]} points" if sizes else ""
+        lines.append(f"{sum(single)} of {len(single)} tested skewed/heavy-tailed, {min(sizes)[1]}\u2013{max(sizes)[1]}: K = 1"
+                     if sizes else f"{sum(single)} of {len(single)} tested skewed/heavy-tailed inputs: K = 1")
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
 NULLS = [("null_iso_gauss_10k", "Round Gaussian"), ("null_aniso_gauss_10k", "Stretched Gaussian"),
          ("null_student_t_10k", "Heavy-tailed"), ("null_swiss_roll_3d_15k", "Swiss roll"),
          ("null_smooth_traj_10k", "Smooth trajectory"), ("null_uniform_sheet_10k", "Uniform sheet")]
@@ -165,12 +197,7 @@ def plate1(D, SC, BL, out):
             axC.add_patch(Rectangle((j + 0.04, i + 0.06), 0.92, 0.88, fc=fc, ec="none"))
             axC.text(j + 0.5, i + 0.52, txt, ha="center", va="center", fontsize=5.6 if txt.endswith("%") else 6.6, color=tc)
     adv = SC.get("adversarial_multiseed", {})
-    ms_note = ""
-    if "swiss_roll_15k_pub_24fresh" in adv:
-        ms_note = (
-            f"\n24 fresh seeds (K=1): Swiss {adv['swiss_roll_15k_pub_24fresh']},\n"
-            f"traj {adv['smooth_traj_10k_pub_24fresh']}, sheet {adv.get('uniform_sheet_10k_param_24fresh', adv.get('uniform_sheet_10k_pub_24fresh', ''))}"
-        )
+    ms_note = multiseed_note(adv)
     axC.text(-3.2, nr + 0.25,
              "Number: clusters reported (truth is 1)\nGrey %: points left unassigned\n\u2013 : not run at this size" + ms_note,
              fontsize=6.0, color="#444444", va="top", linespacing=1.42)
@@ -265,7 +292,7 @@ def plate1(D, SC, BL, out):
         key.append("rings: rare groups not separated")
     axE.set_xlabel("; ".join(key) + " (share of points)", fontsize=6.6, color="#555555", loc="left")
     if not missed:
-        ttl = "Kept whole, every rare group separated"
+        ttl = f"Kept whole, all {len(rare_ids)} rare groups found"
     elif nfound == 0:
         ttl = "Kept whole, rare groups merged in"
     else:
@@ -320,7 +347,13 @@ def plate1(D, SC, BL, out):
         lines.append(f"ARI {ari_txt(a['ari'])} (1M) / {ari_txt(b['ari'])} (10M)")
         lines.append("(rarest 0.05% group merged under 65k Voronoi)")
     else:
-        for lab, r in (("1M", a), ("10M", b)):
+        both_exact = all(r["k_pred"] == r["true_K"] and float(r["ari"]) == 1.0 and float(r["rare_0.05pct_f1"]) == 1.0
+                         for r in (a, b))
+        if both_exact:
+            sr = f" ({a['rare_0.05pct_8seeds']} seeds at 1M)" if "rare_0.05pct_8seeds" in a else ""
+            lines.append(f"1M and 10M: {a['k_pred']} of {a['true_K']} groups, ARI {ari_txt(a['ari'])},")
+            lines.append(f"rare F1 {f3(a['rare_0.05pct_f1'])}{sr}")
+        for lab, r in (() if both_exact else (("1M", a), ("10M", b))):
             rf = r["rare_0.05pct_f1"]
             if r["k_pred"] == r["true_K"]:
                 sr = f" ({r['rare_0.05pct_8seeds']} seeds)" if "rare_0.05pct_8seeds" in r else ""
@@ -397,8 +430,8 @@ def plate2(D, SC, BL, out):
         parts = ([f"{m} digit{'s' if m > 1 else ''} merged"] if m else []) + \
                 ([f"{sp} extra piece{'s' if sp > 1 else ''} (shades)"] if sp else [])
         return "; ".join(parts) if parts else "one cluster per digit"
-    head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters  ARI {f3(F['ari'])}  NMI {f3(F['nmi'])}  {rnd(F['time_s'], 2)} s")
-    head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters  ARI {f3(L['ari'])}  NMI {f3(L['nmi'])}  {rnd(L['time_s'], 2)} s")
+    head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters  ARI {f3(F['ari'])}  NMI {f3(F['nmi'])}  {rnd(F['time_s'], 2)} s", fs=6.3)
+    head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters  ARI {f3(L['ari'])}  NMI {f3(L['nmi'])}  {rnd(L['time_s'], 2)} s", fs=6.3)
     axA.set_xlabel(f"all {len(z['emb']):,} images, {n_true} digits\n{note(fm, fs)}", fontsize=6.6, color="#555555",
                    loc="left", linespacing=1.4)
     axB.set_xlabel(f"UMAP, coloured by majority digit\n{note(lm, ls_)}", fontsize=6.6, color="#555555",
@@ -458,44 +491,44 @@ def plate2(D, SC, BL, out):
     axD1.annotate("Nine labelled datasets, no tuning", xy=(0, 1), xycoords="axes fraction", xytext=(-95, 8),
                   textcoords="offset points", fontsize=8.3, color=INK, annotation_clip=False)
 
-    # E: wall clock
+    # E: wall clock. Real labelled datasets are joined by lines; the two synthetic
+    # megascale runs are a separate segment so the two kinds of input are not read as one curve.
     series = {"fissure_gpu": [], "fissure_cpu": [], "leiden_res_1.0": [], "phenograph": [], "hdbscan_15": []}
     for key, _, _ in REAL:
         mm, n = methods_for(SC, BL, key)
         for s in series:
             if s in mm:
                 series[s].append((n, mm[s]["time_s"]))
-    for k in ("atlas_1M_20cls_rare", "atlas_10M_20cls_rare"):
-        series["fissure_gpu"].append((SC["megascale_gpu"][k]["N"], SC["megascale_gpu"][k]["time_s"]))
     style = {"fissure_gpu": (NAVY, "-", "o", 1.8, "FISSURE, GPU"), "fissure_cpu": (NAVY, "--", "o", 1.2, "FISSURE, CPU"),
-             "leiden_res_1.0": (GOLD, "-", "o", 1.4, "Leiden"), "phenograph": (GREY, "-", "s", 1.0, "PhenoGraph"),
+             "leiden_res_1.0": (GOLD, "-", "o", 1.4, "Leiden, default"), "phenograph": (GREY, "-", "s", 1.0, "PhenoGraph"),
              "hdbscan_15": (GREY, ":", "D", 1.0, "HDBSCAN")}
-    ends = {}
-    for s, pts in series.items():
-        pts = sorted(pts); c, ls, mk, lw, name = style[s]
+    handles = []
+    for s in ("hdbscan_15", "phenograph", "leiden_res_1.0", "fissure_cpu", "fissure_gpu"):
+        pts = sorted(series[s]); c, ls, mk, lw, name = style[s]
         x, y = np.array(pts).T
-        axE.plot(x, y, ls=ls, marker=mk, color=c, lw=lw, ms=3.2 if s != "fissure_gpu" else 4,
-                 mfc="white" if s in ("fissure_cpu", "hdbscan_15") else c, mec=c, mew=0.8,
-                 zorder=4 if s.startswith("fissure") else 2)
-        ends[s] = (x[-1], y[-1], c, name)
+        kw = dict(ls=ls, marker=mk, color=c, lw=lw, ms=3.0 if s != "fissure_gpu" else 3.8,
+                  mfc="white" if s in ("fissure_cpu", "hdbscan_15") else c, mec=c, mew=0.8)
+        axE.plot(x, y, zorder=4 if s.startswith("fissure") else 2, **kw)
+        handles.append(Line2D([], [], label=name, **kw))
+    M = SC["megascale_gpu"]
+    mega = [(M[k]["N"], M[k]["time_s"]) for k in ("atlas_1M_20cls_rare", "atlas_10M_20cls_rare")]
+    mx, my = np.array(mega).T
+    axE.plot(mx, my, "-o", color=NAVY, lw=1.8, ms=3.8, mfc=NAVY, mec=NAVY, zorder=4)
+    for (n, t), lab, (dx, dy), ha in zip(mega, ("1M", "10M"), ((-6, 0), (-5, 3)), ("right", "right")):
+        axE.annotate(f"{rnd(t, 1)} s", xy=(n, t), xytext=(dx, dy), textcoords="offset points", fontsize=6.5,
+                     color=NAVY, fontweight="bold", ha=ha, va="center" if dy == 0 else "bottom")
+    axE.text(mx[0] * 1.2, my[0] * 0.78, "FISSURE, GPU\nsynthetic, 20 groups",
+             fontsize=6.3, color=NAVY, ha="center", va="top", linespacing=1.25)
     axE.set_xscale("log"); axE.set_yscale("log")
-    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.08, 120)
+    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.05, 120)
     axE.set_xticks([1e4, 1e5, 1e6, 1e7], ["10k", "100k", "1M", "10M"])
-    axE.set_yticks([0.1, 1, 10], ["0.1", "1", "10"]); axE.minorticks_off()
+    axE.set_yticks([0.1, 1, 10, 100], ["0.1", "1", "10", "100"]); axE.minorticks_off()
     axE.set_xlabel("Points clustered (log scale)"); axE.set_ylabel("Seconds (log scale)")
-    off = {"fissure_gpu": (-30, -14, "center", "top"), "fissure_cpu": (6, 3, "left", "bottom"),
-           "leiden_res_1.0": (6, 0, "left", "center"), "phenograph": (-6, 4, "right", "bottom"),
-           "hdbscan_15": (6, -2, "left", "top")}
-    axE.text(1.3e6, 4.9, "FISSURE, GPU", fontsize=6.5, color=NAVY, fontweight="bold", ha="center", va="top")
-    for s, (x, y, c, name) in ends.items():
-        if s == "fissure_gpu":
-            continue
-        dx, dy, ha, va = off[s]
-        axE.annotate(name, xy=(x, y), xytext=(dx, dy), textcoords="offset points", fontsize=6.5,
-                     color=GOLD_INK if c == GOLD else ("#555555" if c == GREY else c), ha=ha, va=va,
-                     fontweight="bold" if s == "fissure_gpu" else "normal", path_effects=HALO)
-    axE.text(0.99, 0.03, "other methods were\nnot run beyond 70k", transform=axE.transAxes, fontsize=6.3,
-             color="#666666", ha="right", va="bottom")
+    leg = axE.legend(handles=handles[::-1], loc="lower right", bbox_to_anchor=(1.0, 0.0), fontsize=6.3,
+                     handlelength=2.6, labelspacing=0.35, borderaxespad=0.2,
+                     title="Nine labelled datasets", title_fontsize=6.3)
+    leg._legend_box.align = "left"
+    leg.get_title().set_color("#666666")
     panel_title(axE, "E", "Seconds from 2.6k to 10M points", dx=-30, up=7)
 
     # E, lower: online assignment of new points
@@ -506,11 +539,17 @@ def plate2(D, SC, BL, out):
     unchanged = not any(v["ref_mutated"] for v in O.values())
     y0 = 0.158
     fig.text(0.655, y0, "Adding new points to a finished clustering", fontsize=7.4, fontweight="bold", color=INK)
-    facts = [(f"{rnd(rate[0] / 1e3, 0)}k\u2013{rnd(rate[-1] / 1e3, 0)}k", "points assigned\nper second"),
-             (f"{pct(agree[0], 2)}\u2013{pct(agree[-1], 2)}%", "fitted points given\ntheir own label again"),
-             (f"{rnd(auc[0], 2)}\u2013{rnd(auc[-1], 2)}", "AUROC flagging\nunseen classes")]
+    def span(lo, hi, unit=""):
+        return f"{lo}{unit}" if lo == hi else f"{lo}{unit}\u2013{hi}{unit}"
+    if agree[0] == agree[-1] == 1.0:
+        agree_txt = "100%"
+    else:
+        agree_txt = span(pct(agree[0], 2), pct(agree[-1], 2)) + "%"
+    facts = [(span(rnd(rate[0] / 1e3, 0), rnd(rate[-1] / 1e3, 0), "k"), "points assigned\nper second"),
+             (agree_txt, "fitted points given\ntheir own label again"),
+             (span(rnd(auc[0], 2), rnd(auc[-1], 2)), "AUROC flagging\nunseen classes")]
     for i, (big, small) in enumerate(facts):
-        x = 0.655 + [0, 0.103, 0.228][i]
+        x = 0.655 + [0, 0.105, 0.236][i]
         fig.text(x, y0 - 0.043, big, fontsize=8.0, color=NAVY, fontweight="bold")
         fig.text(x, y0 - 0.053, small, fontsize=6.3, color="#444444", va="top", linespacing=1.25)
     fig.text(0.655, 0.052, "Hydra cells, digits" +

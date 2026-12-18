@@ -3,222 +3,222 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.583,
+      "time_s": 1.031,
       "null_pass": true
     },
     "null_aniso_gauss_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.631,
+      "null_pass": true
+    },
+    "null_student_t_10k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 0.631,
+      "null_pass": true
+    },
+    "null_swiss_roll_3d_15k": {
+      "k_pred": 1,
+      "noise_frac": 0.0,
+      "time_s": 3.525,
+      "null_pass": true
+    },
+    "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
       "time_s": 0.499,
       "null_pass": true
     },
-    "null_student_t_10k": {
-      "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 0.475,
-      "null_pass": true
-    },
-    "null_swiss_roll_3d_15k": {
-      "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 0.643,
-      "null_pass": true
-    },
-    "null_smooth_traj_10k": {
-      "k_pred": 1,
-      "noise_frac": 0.0,
-      "time_s": 0.675,
-      "null_pass": true
-    },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.553,
+      "time_s": 0.628,
       "null_pass": true
     },
     "rare_extreme_50k": {
-      "k_pred": 1,
+      "k_pred": 6,
       "noise_frac": 0.0,
-      "time_s": 2.701,
-      "ari": 0.0,
-      "nmi": 0.0,
-      "rare_f1": 0.0024,
-      "giant_dom": 1.0,
+      "time_s": 4.74,
+      "ari": 0.9867,
+      "nmi": 0.973,
+      "rare_f1": 0.9815,
+      "giant_dom": 0.9999,
       "giant_splits": 1
     },
     "multiscale_imbalanced_40k": {
-      "k_pred": 23,
+      "k_pred": 26,
       "noise_frac": 0.0,
-      "time_s": 2.551,
-      "ari": 0.9972,
-      "nmi": 0.9975,
-      "rare_f1": 0.7614
+      "time_s": 1.88,
+      "ari": 1.0,
+      "nmi": 1.0,
+      "rare_f1": 1.0
     },
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 3.875,
+      "time_s": 1.364,
       "ari": 1.0,
       "nmi": 1.0
     },
     "hydra_22k": {
-      "k_pred": 13,
-      "noise_frac": 0.0,
-      "time_s": 1.808,
-      "ari": 0.3765,
-      "nmi": 0.6869,
-      "rare_f1": 0.1992
-    },
-    "immune_33k": {
-      "k_pred": 23,
-      "noise_frac": 0.0,
-      "time_s": 2.74,
-      "ari": 0.3461,
-      "nmi": 0.6195,
-      "rare_f1": 0.2029
-    },
-    "heart_60k": {
       "k_pred": 30,
       "noise_frac": 0.0,
-      "time_s": 6.091,
-      "ari": 0.1056,
-      "nmi": 0.5577,
-      "rare_f1": 0.2118
+      "time_s": 3.034,
+      "ari": 0.645,
+      "nmi": 0.8392,
+      "rare_f1": 0.5631
+    },
+    "immune_33k": {
+      "k_pred": 35,
+      "noise_frac": 0.0,
+      "time_s": 2.451,
+      "ari": 0.4181,
+      "nmi": 0.6808,
+      "rare_f1": 0.7273
+    },
+    "heart_60k": {
+      "k_pred": 37,
+      "noise_frac": 0.0,
+      "time_s": 6.986,
+      "ari": 0.2559,
+      "nmi": 0.5863,
+      "rare_f1": 0.2525
     },
     "mnist_70k": {
-      "k_pred": 11,
+      "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 5.17,
-      "ari": 0.9131,
-      "nmi": 0.9096
+      "time_s": 10.466,
+      "ari": 0.9201,
+      "nmi": 0.907
     },
     "fmnist_70k": {
       "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 5.035,
-      "ari": 0.3811,
-      "nmi": 0.6088
+      "time_s": 8.736,
+      "ari": 0.4963,
+      "nmi": 0.676
     }
   },
   "dev_fissure_cpu": {
     "null_iso_gauss_10k": {
       "k_pred": 1,
-      "time_s": 2.649,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 1.068,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
-      "time_s": 2.199,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 0.698,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_student_t_10k": {
       "k_pred": 1,
-      "time_s": 2.266,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 0.687,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
-      "time_s": 0.642,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 3.193,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
-      "time_s": 2.398,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 0.595,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
-      "time_s": 3.674,
-      "null_pass": true,
       "noise_frac": 0.0,
+      "time_s": 0.71,
+      "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "rare_extreme_50k": {
-      "k_pred": 1,
-      "time_s": 45.324,
-      "ari": 0.0,
-      "nmi": 0.0,
-      "rare_f1": 0.0024,
-      "giant_dom": 1.0,
+      "k_pred": 6,
       "noise_frac": 0.0,
+      "time_s": 5.454,
+      "ari": 0.9867,
+      "nmi": 0.973,
+      "rare_f1": 0.9815,
+      "giant_dom": 0.9999,
       "giant_splits": 1,
       "gpu_cpu_ari": 1.0
     },
     "multiscale_imbalanced_40k": {
-      "k_pred": 23,
-      "time_s": 33.182,
-      "ari": 0.9972,
-      "nmi": 0.9975,
-      "rare_f1": 0.7614,
+      "k_pred": 26,
       "noise_frac": 0.0,
+      "time_s": 2.375,
+      "ari": 1.0,
+      "nmi": 1.0,
+      "rare_f1": 1.0,
       "gpu_cpu_ari": 1.0
     },
     "hierarchical_tree_30k": {
       "k_pred": 60,
-      "time_s": 19.097,
+      "noise_frac": 0.0,
+      "time_s": 1.627,
       "ari": 1.0,
       "nmi": 1.0,
-      "noise_frac": 0.0,
       "gpu_cpu_ari": 1.0
     },
     "hydra_22k": {
-      "k_pred": 13,
-      "time_s": 8.755,
-      "ari": 0.3765,
-      "nmi": 0.6869,
-      "rare_f1": 0.1992,
+      "k_pred": 30,
       "noise_frac": 0.0,
+      "time_s": 3.23,
+      "ari": 0.645,
+      "nmi": 0.8392,
+      "rare_f1": 0.5631,
       "gpu_cpu_ari": 1.0
     },
     "immune_33k": {
-      "k_pred": 23,
-      "time_s": 14.882,
-      "ari": 0.3461,
-      "nmi": 0.6195,
-      "rare_f1": 0.2029,
+      "k_pred": 35,
       "noise_frac": 0.0,
+      "time_s": 2.689,
+      "ari": 0.4181,
+      "nmi": 0.6808,
+      "rare_f1": 0.7273,
       "gpu_cpu_ari": 1.0
     },
     "heart_60k": {
-      "k_pred": 30,
-      "time_s": 36.813,
-      "ari": 0.0872,
-      "nmi": 0.5542,
-      "rare_f1": 0.2118,
+      "k_pred": 37,
       "noise_frac": 0.0,
-      "gpu_cpu_ari": 0.8937
+      "time_s": 7.805,
+      "ari": 0.2559,
+      "nmi": 0.5863,
+      "rare_f1": 0.2525,
+      "gpu_cpu_ari": 1.0
     },
     "mnist_70k": {
-      "k_pred": 11,
-      "time_s": 41.862,
-      "ari": 0.9131,
-      "nmi": 0.9096,
+      "k_pred": 10,
       "noise_frac": 0.0,
+      "time_s": 11.367,
+      "ari": 0.9201,
+      "nmi": 0.907,
       "gpu_cpu_ari": 1.0
     },
     "fmnist_70k": {
       "k_pred": 10,
-      "time_s": 41.704,
-      "ari": 0.3811,
-      "nmi": 0.6088,
       "noise_frac": 0.0,
+      "time_s": 10.361,
+      "ari": 0.4963,
+      "nmi": 0.676,
       "gpu_cpu_ari": 1.0
     }
   },
   "hierarchy_consistency": {
     "multiscale_imbalanced_40k": {
-      "leaf_K": 23,
-      "leaf_ari": 0.9972,
+      "leaf_K": 26,
+      "leaf_ari": 1.0,
       "mid_K": 10,
       "mid_ari": 1.0,
       "mid_nmi": 1.0,
@@ -245,26 +245,26 @@
       "n_train": 17392,
       "n_query_in_dist": 4348,
       "n_query_ood": 967,
-      "train_ari": 0.3419,
-      "test_in_dist_ari": 0.3529,
-      "test_in_dist_nmi": 0.65,
-      "ood_novelty_auroc": 0.8935,
-      "predict_time_s": 0.008,
-      "predict_cells_per_s": 543862
+      "train_ari": 0.5289,
+      "test_in_dist_ari": 0.5203,
+      "test_in_dist_nmi": 0.7964,
+      "ood_novelty_auroc": 0.9652,
+      "predict_time_s": 0.0284,
+      "predict_cells_per_s": 153074
     },
     "mnist_70k": {
       "row_perm_ari": 1.0,
       "ref_mutated": false,
-      "self_predict_agreement": 0.9994,
+      "self_predict_agreement": 1.0,
       "n_train": 44841,
       "n_query_in_dist": 11211,
       "n_query_ood": 13948,
-      "train_ari": 0.9353,
-      "test_in_dist_ari": 0.936,
-      "test_in_dist_nmi": 0.9272,
-      "ood_novelty_auroc": 0.88,
-      "predict_time_s": 0.0278,
-      "predict_cells_per_s": 403431
+      "train_ari": 0.9361,
+      "test_in_dist_ari": 0.9546,
+      "test_in_dist_nmi": 0.9403,
+      "ood_novelty_auroc": 0.9486,
+      "predict_time_s": 0.0932,
+      "predict_cells_per_s": 120301
     }
   },
   "blind_holdout": {
@@ -274,20 +274,20 @@
       "true_K": 8,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 2,
+          "k_pred": 6,
           "noise_frac": 0.0,
-          "time_s": 0.234,
-          "ari": 0.355,
-          "nmi": 0.5155,
-          "rare_f1": 0.0428
+          "time_s": 0.136,
+          "ari": 0.7139,
+          "nmi": 0.8246,
+          "rare_f1": 0.9286
         },
         "fissure_cpu": {
-          "k_pred": 2,
+          "k_pred": 6,
           "noise_frac": 0.0,
-          "time_s": 0.315,
-          "ari": 0.355,
-          "nmi": 0.5155,
-          "rare_f1": 0.0428,
+          "time_s": 0.188,
+          "ari": 0.7139,
+          "nmi": 0.8246,
+          "rare_f1": 0.9286,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -362,20 +362,20 @@
       "true_K": 19,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 2,
+          "k_pred": 4,
           "noise_frac": 0.0,
-          "time_s": 0.253,
-          "ari": 0.1309,
-          "nmi": 0.3453,
-          "rare_f1": 0.0179
+          "time_s": 0.163,
+          "ari": 0.1695,
+          "nmi": 0.427,
+          "rare_f1": 0.0216
         },
         "fissure_cpu": {
-          "k_pred": 2,
+          "k_pred": 4,
           "noise_frac": 0.0,
-          "time_s": 0.363,
-          "ari": 0.1309,
-          "nmi": 0.3453,
-          "rare_f1": 0.0179,
+          "time_s": 0.179,
+          "ari": 0.1695,
+          "nmi": 0.427,
+          "rare_f1": 0.0216,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -450,20 +450,20 @@
       "true_K": 14,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 19,
+          "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 1.767,
-          "ari": 0.4068,
-          "nmi": 0.6551,
-          "rare_f1": 0.065
+          "time_s": 1.189,
+          "ari": 0.4347,
+          "nmi": 0.7035,
+          "rare_f1": 0.4204
         },
         "fissure_cpu": {
-          "k_pred": 19,
+          "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 4.823,
-          "ari": 0.4068,
-          "nmi": 0.6551,
-          "rare_f1": 0.065,
+          "time_s": 1.316,
+          "ari": 0.4347,
+          "nmi": 0.7035,
+          "rare_f1": 0.4204,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -538,20 +538,20 @@
       "true_K": 17,
       "methods": {
         "fissure_gpu": {
-          "k_pred": 25,
+          "k_pred": 36,
           "noise_frac": 0.0,
-          "time_s": 2.746,
-          "ari": 0.4106,
-          "nmi": 0.6981,
-          "rare_f1": 0.0263
+          "time_s": 3.833,
+          "ari": 0.4836,
+          "nmi": 0.7258,
+          "rare_f1": 0.8043
         },
         "fissure_cpu": {
-          "k_pred": 25,
+          "k_pred": 36,
           "noise_frac": 0.0,
-          "time_s": 13.713,
-          "ari": 0.4106,
-          "nmi": 0.6981,
-          "rare_f1": 0.0263,
+          "time_s": 4.345,
+          "ari": 0.4836,
+          "nmi": 0.7258,
+          "rare_f1": 0.8043,
           "gpu_cpu_ari": 1.0
         },
         "leiden_res_0.2": {
@@ -627,8 +627,8 @@
       "D": 32,
       "k_pred": 1,
       "null_pass": true,
-      "time_s": 9.43,
-      "peak_vram_gb": 4.36
+      "time_s": 11.18,
+      "peak_vram_gb": 0.2
     },
     "atlas_1M_20cls_rare": {
       "N": 1000000,
@@ -637,10 +637,10 @@
       "k_pred": 20,
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
-      "runs_3_bit_identical": true,
-      "time_s": 9.1,
-      "peak_vram_gb": 4.36,
-      "seed": 77
+      "rare_0.05pct_8seeds": "8/8",
+      "time_s": 5.89,
+      "peak_vram_gb": 0.2,
+      "runs_3_bit_identical": true
     },
     "atlas_10M_20cls_rare": {
       "N": 10000000,
@@ -649,141 +649,133 @@
       "k_pred": 20,
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
-      "time_s": 63.75,
-      "peak_vram_gb": 4.36,
-      "seed": 77
+      "time_s": 29.59,
+      "peak_vram_gb": 0.2
     }
   },
-  "version": "0.6.0",
+  "version": "0.7.0",
   "adversarial_multiseed": {
-    "swiss_roll_15k_pub_12seeds": "11/12",
-    "smooth_traj_10k_pub_12seeds": "12/12",
-    "uniform_sheet_10k_param_12seeds": "9/12",
-    "swiss_roll_15k_pub_24fresh": "21/24",
-    "smooth_traj_10k_pub_24fresh": "24/24",
-    "uniform_sheet_10k_param_24fresh": "17/24",
-    "uniform_sheet_10k_area_20seeds": "20/20",
-    "uniform_sheet_10k_area_40seeds": "38/40",
-    "gauss_2d_20k_40seeds": "39/40",
-    "gauss_3d_20k_40seeds": "40/40",
-    "cauchy_5d_2k_20seeds": "20/20",
-    "cauchy_5d_10k_10seeds": "10/10",
-    "aniso_t2_50d_10k_10seeds": "10/10",
-    "banana_2d_3k_20seeds": "20/20",
-    "ring_10d_2k_20seeds": "20/20",
-    "ring_2d_2k_20seeds": "20/20",
-    "extended_null_families": "8/8",
-    "bimodal_2d_6k_8sigma": "10/10",
-    "bimodal_3d_12k_8sigma": "10/10",
-    "bimodal_10d_8sigma": "10/10",
-    "bimodal_50d_5sigma": "10/10",
-    "pigeonhole_1000sigma": {
-      "5000_vs_16": 1,
-      "5000_vs_20": 2,
-      "5000_vs_24": 2,
-      "5000_vs_30": 2,
-      "5000_vs_36": 2,
-      "5000_vs_44": 2,
-      "5000_vs_50": 2,
-      "20000_vs_24": 2,
-      "20000_vs_30": 2,
-      "20000_vs_36": 2,
-      "20000_vs_44": 2,
-      "20000_vs_50": 2
-    },
-    "imbalanced_5000_vs_50": {
-      "sep_5.0": 1,
-      "sep_6.0": 1,
-      "sep_6.5": 1,
-      "sep_7.0": 1,
-      "sep_8.0": 1
-    }
+    "traj_density_192": "190/192",
+    "line_density_48": "46/48",
+    "ring_10d_2k": "20/20",
+    "cauchy_5d_2k": "20/20",
+    "banana_2d_3k": "20/20",
+    "laplace_60k_d10": "1/1",
+    "laplace_200k_d10": "1/1",
+    "gamma05_10k_d30": "1/1",
+    "gamma1_40k_d32": "1/1",
+    "gamma2_200k_d50": "1/1",
+    "lognormal05_200k_d50": "1/1",
+    "lognormal10_10k_d30": "1/1",
+    "student_t3_200k_d50": "1/1"
   },
   "subsample_stability_99pct_10x": {
     "pbmc3k": {
-      "med_ari": 0.5799,
-      "min_ari": 0.3554,
-      "max_ari": 0.5831,
-      "ks": [
-        2,
-        3,
-        3,
-        2,
-        3,
-        3,
-        3,
-        3,
-        3,
-        3
-      ]
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.7113,
+      "med_ari": 0.7142,
+      "max_ari": 0.716,
+      "k_min": 6,
+      "k_med": 6,
+      "k_max": 6,
+      "k_collapses": 0
     },
     "human_pancreas": {
-      "med_ari": 0.4109,
-      "min_ari": 0.3684,
-      "max_ari": 0.4306,
-      "ks": [
-        17,
-        18,
-        21,
-        16,
-        22,
-        21,
-        19,
-        20,
-        20,
-        20
-      ]
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.4344,
+      "med_ari": 0.4347,
+      "max_ari": 0.4381,
+      "k_min": 26,
+      "k_med": 26,
+      "k_max": 27,
+      "k_collapses": 0
     },
     "hydra_22k": {
-      "med_ari": 0.3346,
-      "min_ari": 0.2855,
-      "max_ari": 0.4103,
-      "ks": [
-        10,
-        8,
-        10,
-        13,
-        9,
-        9,
-        13,
-        9,
-        13,
-        11
-      ]
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.6335,
+      "med_ari": 0.6426,
+      "max_ari": 0.6471,
+      "k_min": 30,
+      "k_med": 31,
+      "k_max": 32,
+      "k_collapses": 0
     },
     "heart_60k": {
-      "med_ari": 0.0895,
-      "min_ari": 0.0774,
-      "max_ari": 0.1216,
-      "ks": [
-        29,
-        32,
-        28,
-        29,
-        32,
-        27,
-        30,
-        28,
-        30,
-        28
-      ]
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.2052,
+      "med_ari": 0.2089,
+      "max_ari": 0.2548,
+      "k_min": 37,
+      "k_med": 38,
+      "k_max": 39,
+      "k_collapses": 0
     },
     "mnist_70k": {
-      "med_ari": 0.7336,
-      "min_ari": 0.6748,
-      "max_ari": 0.876,
-      "ks": [
-        8,
-        10,
-        10,
-        9,
-        8,
-        8,
-        12,
-        13,
-        7,
-        9
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.9092,
+      "med_ari": 0.9168,
+      "max_ari": 0.9191,
+      "k_min": 10,
+      "k_med": 10,
+      "k_max": 10,
+      "k_collapses": 0
+    },
+    "human_lung": {
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.4473,
+      "med_ari": 0.4832,
+      "max_ari": 0.4866,
+      "k_min": 32,
+      "k_med": 36,
+      "k_max": 37,
+      "k_collapses": 0
+    },
+    "immune_33k": {
+      "n_draws": 10,
+      "frac": 0.99,
+      "seeds": "1000..1009",
+      "min_ari": 0.4181,
+      "med_ari": 0.4185,
+      "max_ari": 0.4274,
+      "k_min": 34,
+      "k_med": 35,
+      "k_max": 36,
+      "k_collapses": 0
+    }
+  },
+  "external_validation": {
+    "trachea_gse103354": {
+      "N": 7193,
+      "D": 50,
+      "k_pred": 7,
+      "ari": 0.812,
+      "nmi": 0.7553,
+      "ionocyte_f1": 0.7619,
+      "tuft_f1": 0.8811,
+      "neuroendocrine_f1": 0.8434,
+      "ionocyte_30refits_found": "30/30",
+      "ionocyte_30refits_min_med": [
+        0.72,
+        0.762
       ]
+    },
+    "digits_pca30": {
+      "N": 1797,
+      "D": 30,
+      "k_pred": 12,
+      "ari": 0.8756
     }
   }
 }

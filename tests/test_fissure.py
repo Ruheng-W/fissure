@@ -341,82 +341,6 @@ def test_area_uniform_saddle_sheet_null_calibration():
         assert Fissure(device="cpu").fit(X).n_clusters_ == 1
 
 
-def test_paris_nn_chain_matches_brute_force_greedy():
-    """Nearest-Neighbor Chain reproduces exact global-max Paris modularity-resolution merge heights."""
-    import scipy.sparse as sp
-    from fissure._graph import _paris_nn_chain_nb
-
-    rng = np.random.default_rng(123)
-    n = 60
-    M = rng.uniform(0.0, 1.0, (n, n)) * (rng.uniform(0.0, 1.0, (n, n)) < 0.2)
-    M = 0.5 * (M + M.T)
-    np.fill_diagonal(M, 0.0)
-    W = sp.csr_matrix(M)
-    vol = np.asarray(W.sum(axis=1)).ravel()
-    _, _, rs, _ = _paris_nn_chain_nb(n, W.indptr, W.indices, W.data, vol)
-
-    # Brute-force reference
-    A = M.copy()
-    v_ref = vol.copy()
-    act = np.ones(n, dtype=bool)
-    ref_sc = []
-    while True:
-        best_s = -1.0
-        bi = bj = -1
-        for i in range(n):
-            if not act[i] or v_ref[i] <= 0.0:
-                continue
-            for j in range(i + 1, n):
-                if not act[j] or v_ref[j] <= 0.0 or A[i, j] <= 0.0:
-                    continue
-                sc = A[i, j] / (v_ref[i] * v_ref[j])
-                if sc > best_s:
-                    best_s, bi, bj = sc, i, j
-        if best_s <= 0.0:
-            break
-        ref_sc.append(best_s)
-        A[bi] += A[bj]
-        A[:, bi] += A[:, bj]
-        A[bi, bi] = 0.0
-        v_ref[bi] += v_ref[bj]
-        act[bj] = False
-
-    assert len(rs) == len(ref_sc)
-    rs_s = np.sort(rs)[::-1]
-    rf_s = np.sort(ref_sc)[::-1]
-    assert np.allclose(rs_s, rf_s, rtol=1e-12, atol=1e-15)
-
-
-def test_bidir_dijkstra_absorbed_edge_cost_no_cycle():
-    """Floating-point-absorbed edge costs (du + c == du) cannot create equal-distance parent cycles."""
-    import scipy.sparse as sp
-    from fissure._stats import GeodesicWorkspace, _bidir_dijkstra_sub_nb
-
-    G = sp.csr_matrix(
-        (
-            np.array([2.0, 2.0, 1e-17, 1e-17, 2.0, 2.0, 2.0, 2.0], dtype=np.float64),
-            (np.array([4, 3, 3, 2, 2, 1, 1, 0]), np.array([3, 4, 2, 3, 1, 2, 0, 1])),
-        ),
-        shape=(5, 5),
-    )
-    ws = GeodesicWorkspace(5, G.nnz)
-    p1 = _bidir_dijkstra_sub_nb(
-        4, 0, np.array([4, 3, 2], dtype=np.int32), np.array([1, 0], dtype=np.int32),
-        G.indptr.astype(np.int32), G.indices.astype(np.int32), G.data,
-        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
-        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b, ws.stamp_arr,
-    )
-    assert p1.tolist() == [4, 3, 2, 1, 0]
-
-    p2 = _bidir_dijkstra_sub_nb(
-        0, 4, np.array([0, 1], dtype=np.int32), np.array([2, 3, 4], dtype=np.int32),
-        G.indptr.astype(np.int32), G.indices.astype(np.int32), G.data,
-        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
-        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b, ws.stamp_arr,
-    )
-    assert p2.tolist() == [0, 1, 2, 3, 4]
-
-
 def test_duplicate_and_integer_lattice_rows_terminate():
     """FISSURE terminates cleanly on rounded integer-lattice inputs and duplicated-row scale-gap inputs."""
     rng = np.random.default_rng(0)
@@ -436,45 +360,31 @@ def test_duplicate_and_integer_lattice_rows_terminate():
     assert m_dup.n_clusters_ >= 2 and len(m_dup.labels_) == len(X_dup)
 
 
-def test_cpu_voronoi_coarsen_bounded_memory_and_exact_lloyd():
-    """CPU megascale Voronoi coarsening stays memory-bounded (Python/NumPy heap) and matches exact Lloyd assignments."""
-    import tracemalloc
-    from scipy.spatial.distance import cdist
-    from fissure._core import _megascale_voronoi_coarsen
+def test_smooth_density_gradient_trajectories_stay_whole():
+    """S1 regression: smooth 1D trajectories with non-uniform density gradients remain K=1."""
+    for kind in ("uniform", "exp", "halfnormal", "beta_2_5"):
+        for d in (10, 50):
+            r = np.random.default_rng([1, 2000, d, len(kind)])
+            if kind == "exp":
+                t = r.exponential(3.0, 2000)
+            elif kind == "halfnormal":
+                t = np.abs(r.standard_normal(2000)) * 4.0
+            elif kind == "uniform":
+                t = r.uniform(0.0, 10.0, 2000)
+            else:
+                t = r.beta(2.0, 5.0, 2000) * 10.0
+            X = 0.2 * r.standard_normal((2000, d))
+            X[:, 0] += t
+            X[:, 1] += np.sin(t)
+            assert Fissure(device="cpu").fit(X.astype(np.float32)).n_clusters_ == 1, f"Split on {kind} d={d}"
 
-    # 1. Exact 2-pass Lloyd + final assignment parity against brute-force float64 cdist
-    rng = np.random.default_rng(123)
-    X_small = rng.standard_normal((500, 8)).astype(np.float32)
-    M = 16
-    cents_got, inv_got = _megascale_voronoi_coarsen(X_small, n_micro=M, device="cpu")
 
-    seed_idx = np.linspace(0, len(X_small) - 1, M, dtype=np.int64)
-    cents_ref = X_small[seed_idx].astype(np.float64).copy()
-    for _ in range(2):
-        lbl = np.argmin(cdist(X_small.astype(np.float64), cents_ref), axis=1)
-        for j in range(M):
-            mask = lbl == j
-            if np.any(mask):
-                cents_ref[j] = X_small[mask].astype(np.float64).mean(axis=0)
-    lbl_ref = np.argmin(cdist(X_small.astype(np.float64), cents_ref), axis=1)
-    uniq_ref, inv_ref = np.unique(lbl_ref, return_inverse=True)
-    assert np.array_equal(inv_got, inv_ref)
-    assert np.allclose(cents_got, cents_ref[uniq_ref].astype(np.float32), rtol=1e-5, atol=1e-5)
-
-    # 2. Bounded Python/NumPy heap: (16384, 8) against M=4096 stays well below 128 MiB (main allocated ~1,074 MB)
-    X_mem = np.random.default_rng(0).standard_normal((16384, 8)).astype(np.float32)
-    was_tracing = tracemalloc.is_tracing()
-    if not was_tracing:
-        tracemalloc.start()
-    tracemalloc.reset_peak()
-    base_bytes, _ = tracemalloc.get_traced_memory()
-    try:
-        c_mem, inv_mem = _megascale_voronoi_coarsen(X_mem, n_micro=4096, device="cpu")
-        _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        if not was_tracing:
-            tracemalloc.stop()
-    assert len(c_mem) > 0 and len(inv_mem) == len(X_mem)
-    assert (peak_bytes - base_bytes) < 128 * 1024 * 1024, (
-        f"Peak traced memory delta too high: {(peak_bytes - base_bytes) / 1e6:.1f} MB"
-    )
+def test_skewed_and_heavy_tailed_independent_axes_stay_whole():
+    """S2 regression: Gamma(0.5) 10k x 30 & LogNormal(1.0) 10k x 30 stay K=1 (failed K=30 without retention weighting)."""
+    rng = np.random.default_rng(2026)
+    for name, X in [
+        ("gamma_05_10k_d30", rng.gamma(0.5, size=(10000, 30))),
+        ("lognormal_10_10k_d30", np.exp(rng.standard_normal((10000, 30)))),
+        ("gamma_1_10k_d32", rng.gamma(1.0, size=(10000, 32))),
+    ]:
+        assert Fissure(device="cpu").fit(X.astype(np.float32)).n_clusters_ == 1, f"Split on {name}"

@@ -1,707 +1,706 @@
-"""Unified statistical valley inference and Fermat-geodesic principal-curve arc-length for FISSURE."""
+"""Coarsen candidate blocks by diffusion relative to an interface null."""
 
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from dataclasses import dataclass
 
 import numpy as np
-import scipy.sparse as sp
 from numba import njit
-from scipy.stats import binom
+from scipy.special import expit, log_ndtr
+
+from ._propose import _groups, contract
+from ._support import tiles
 
 
-@njit(cache=True)
-def _kl_bern(p_hat: float, p0: float) -> float:
-    """One-sided Bernoulli KL divergence for p_hat < p0."""
-    if p_hat >= p0:
-        return 0.0
-    if p_hat <= 0.0:
-        return -math.log(max(1.0 - p0, 1e-300))
-    return p_hat * math.log(p_hat / p0) + (1.0 - p_hat) * math.log((1.0 - p_hat) / (1.0 - p0))
+@dataclass
+class _Moments:
+    count: int
+    mean: np.ndarray
+    scatter: np.ndarray
+    # A weighted contrast of these rows of the proposal table has exactly
+    # the mean displacement of this block relative to another one.
+    members: tuple = ()
 
-
-@njit(cache=True)
-def _select_s1_valley_triple_nb(
-    vals: np.ndarray,
-    cnts_l: np.ndarray,
-    cnts_r: np.ndarray,
-    ma: float,
-    mb: float,
-    tol: float,
-) -> Tuple[bool, float, float, float, float]:
-    """
-    Strictly on S1: select the single 3-interval valley triple (a, b, c, d) with
-    a <= ma <= b < c <= mb <= d maximizing the Laplace-buffered binomial Chernoff
-    valley divergence against both flanking modes.
-    """
-    nq = len(vals)
-    best_stat = 0.0
-    ba = 0.0
-    bb = 0.0
-    bc = 0.0
-    bd = 0.0
-    found = False
-    for ib in range(nq):
-        vb = vals[ib]
-        if vb < ma - tol or vb >= mb - tol:
-            continue
-        kb = cnts_l[ib]
-        for ic in range(ib + 1, nq):
-            vc = vals[ic]
-            if vc <= ma + tol or vc > mb + tol:
-                continue
-            Lm = vc - vb
-            if Lm <= tol:
-                continue
-            kc = cnts_l[ic]
-            n_m = kc - kb
-            if n_m < 0:
-                n_m = 0
-            nm_eff = float(n_m) + 1.0
-
-            best_L = 0.0
-            cand_a = 0.0
-            ok_L = False
-            for ia in range(ib):
-                va = vals[ia]
-                if va > ma + tol:
-                    break
-                La = vb - va
-                if La <= tol:
-                    continue
-                n_l = kb - cnts_l[ia]
-                if n_l < 3:
-                    continue
-                tot_l = float(n_l) + nm_eff
-                p0 = Lm / (La + Lm)
-                ph = nm_eff / tot_l
-                if ph < p0:
-                    st = tot_l * _kl_bern(ph, p0)
-                    if st > best_L:
-                        best_L = st
-                        cand_a = va
-                        ok_L = True
-            if not ok_L or best_L <= best_stat:
-                continue
-
-            best_R = 0.0
-            cand_d = 0.0
-            ok_R = False
-            for id_ in range(ic + 1, nq):
-                vd = vals[id_]
-                if vd < mb - tol:
-                    continue
-                Ld = vd - vc
-                if Ld <= tol:
-                    continue
-                n_r = cnts_r[id_] - kc
-                if n_r < 3:
-                    continue
-                tot_r = nm_eff + float(n_r)
-                p0 = Lm / (Lm + Ld)
-                ph = nm_eff / tot_r
-                if ph < p0:
-                    st = tot_r * _kl_bern(ph, p0)
-                    if st > best_R:
-                        best_R = st
-                        cand_d = vd
-                        ok_R = True
-            if not ok_R:
-                continue
-
-            sc = best_L if best_L < best_R else best_R
-            if sc > best_stat:
-                best_stat = sc
-                ba = cand_a
-                bb = vb
-                bc = vc
-                bd = cand_d
-                found = True
-    return found, ba, bb, bc, bd
-
-
-_Q_VALLEY_GRID = np.array([0.001, 0.005, 0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98, 0.995, 0.999])
-
-
-def fit_s1_valley_triple(
-    z1_a: np.ndarray, z1_b: np.ndarray
-) -> Optional[Tuple[float, float, float, float]]:
-    """Fit the single optimal 3-interval valley (a, b, c, d) strictly on S1 (scale-invariant)."""
-    if len(z1_a) < 3 or len(z1_b) < 3:
-        return None
-    ma = float(np.median(z1_a))
-    mb = float(np.median(z1_b))
-    if mb <= ma:
-        return None
-    z1 = np.sort(np.concatenate([z1_a, z1_b]))
-    vals = np.unique(
-        np.concatenate(
-            [np.quantile(z1_a, _Q_VALLEY_GRID), np.quantile(z1_b, _Q_VALLEY_GRID), np.linspace(ma, mb, 19)]
+    def join(self, other):
+        n = self.count + other.count
+        weight = other.count / n
+        change = other.mean - self.mean
+        return _Moments(
+            n,
+            self.mean + weight * change,
+            self.scatter + other.scatter + self.count * weight * np.outer(change, change),
+            self.members + other.members,
         )
+
+
+def _blocks(x, labels, owner):
+    """Visit all observations of each block, in a bounded work buffer."""
+    for slot in tiles(len(x), x.raw.shape[1]):
+        groups = labels[owner[x.order[slot]]]
+        rank = np.argsort(groups, kind="stable")
+        y = groups[rank]
+        values = x[slot.start + rank]
+        starts = np.r_[0, np.flatnonzero(y[1:] != y[:-1]) + 1, len(y)]
+        for a, b in zip(starts, starts[1:]):
+            yield y[a], values[a:b]
+
+
+def _haar_variance(scatter, df):
+    """Variance of m times the normalized squared-radius concentration.
+
+    Conditional on scatter, a centred Gaussian block has Haar-distributed
+    row directions in the (m-1)-dimensional mean-zero subspace. Only the
+    traceless part of its spectrum can fluctuate under these rotations.
+    In dimensions one and two the fourth-power sum is constant.
+    """
+    if df <= 2:
+        return 0.0
+    square = scatter @ scatter
+    t2 = np.sum(scatter * scatter)
+    t3 = np.sum(square * scatter)
+    t4 = np.sum(square * square)
+    u = t2 - 1.0 / df
+    v = t4 - 4.0 * t3 / df + 6.0 * t2 / df**2 - 3.0 / df**3
+    numerator = (df**2 + 6 * df + 12) * u**2 + 2 * df * (df + 2) * v
+    return 8.0 * (df - 2) * max(0.0, numerator) / ((df + 2)**2 * (df + 4) * (df + 6))
+
+
+@njit(cache=True, nogil=True)
+def _exchange(indptr, indices, weights, volume, scale, dimension):
+    """Resolved change of scale between two endpoints of one contact.
+
+    At stationarity the two ends sampled independently given a common
+    middle vertex have the same joint law as a two-step walk. Compare
+    assigning their scales in the observed vs. exchanged order. The squared
+    Gaussian affinity of the two assignments is (4ab/(a+b)^2)^dimension.
+    Use the orthogonal fraction of their squared relative displacement,
+    (a-b)^2 / (a b). A constant scale field gives exactly zero.
+    """
+    shift = np.zeros(len(scale))
+    for i, a in enumerate(scale):
+        for slot in range(indptr[i], indptr[i + 1]):
+            middle = indices[slot]
+            endpoint = 0.0
+            for t in range(indptr[middle], indptr[middle + 1]):
+                j = indices[t]
+                b = scale[j]
+                distance = (a - b)**2 / (a * b)
+                # 4ab/(a+b)^2 = 1 / (1 + distance / 4).
+                resolved = -math.expm1(-dimension * math.log1p(0.25 * distance))
+                endpoint += weights[t] * (resolved * distance)
+            shift[i] += weights[slot] * (endpoint / volume[middle])
+        shift[i] = math.log1p(shift[i] / volume[i])
+    return shift
+
+
+def _radial_noise(x, labels, owner, parts, within, quotient, volume):
+    """Estimate excess radial scatter, conditioning out centre contrasts.
+
+    Whiten by within/n + between/(k-1). Form the between scatter *after*
+    standardizing on the residual: otherwise an arbitrarily distant group
+    can erase the residual directions by cancellation in a Gram matrix.
+    """
+    n, d = x.shape
+    k = len(parts)
+    means = np.stack([part.mean for part in parts])
+    counts = np.asarray([part.count for part in parts])
+    factor = np.linalg.cholesky(within)
+    contrasts = np.sqrt(counts)[:, None] * means
+    white = np.linalg.solve(factor, contrasts.T).T
+    # Complete the right basis, but never form a k-by-k matrix when k > d.
+    _, singular, vt = np.linalg.svd(white, full_matrices=k < d)
+    singular = np.pad(singular, (0, d - len(singular)))
+    dimension = np.sum(1.0 / (1.0 + singular**2))
+    scales = np.hypot(1.0 / math.sqrt(n), singular / math.sqrt(k - 1))
+    whitening = np.linalg.solve(factor.T, vt.T / scales)
+    log_ratio = np.zeros(k)
+    variance = np.zeros(k)
+    radii = np.zeros(k)
+    fourth = np.zeros(k)
+    scatter = np.zeros((k, d, d))
+    for i, block in _blocks(x, labels, owner):
+        residuals = (block - means[i]) @ whitening
+        radius2 = np.einsum("ij,ij->i", residuals, residuals)
+        radii[i] += radius2.sum()
+        fourth[i] += radius2 @ radius2
+        scatter[i] += residuals.T @ residuals
+    for i, part in enumerate(parts):
+        total = radii[i]
+        if total == 0.0:
+            continue
+        m = part.count
+        shape = scatter[i] / total
+        expected = (1.0 + 2.0 * np.sum(shape * shape)) * (m - 1) / (m + 1)
+        observed = m * fourth[i] / (total * total)
+        log_ratio[i] = math.log(observed / expected)
+        variance[i] = _haar_variance(shape, m - 1) / expected**2
+    # Common log excess constrained to be nonnegative. The null and an
+    # exponential scale alternative have equal prior odds. Marginalize the
+    # latter against the normal approximation to the measured log moment;
+    # weight the unpenalized effect estimate by its posterior support.
+    # A change in the local scale of neighboring populations also
+    # broadens radii. Subtract its observable log moment *before* fitting
+    # the common excess. Both expectations refer to the stationary walk.
+    # One prior residual per fitted centre accounts for the lost degree
+    # of freedom; all observations contribute to the common unit.
+    shares = volume / volume.sum()
+    prior = radii.sum() / n
+    scale = (radii + prior) / counts if prior else np.ones(k)
+    explained = _exchange(
+        quotient.indptr, quotient.indices, quotient.data, volume, scale, dimension
     )
-    if len(vals) < 4:
-        return None
-    span = float(vals[-1] - vals[0])
-    if span <= 0.0:
-        return None
-    tol = span * 1e-12
-    cnts_l = np.searchsorted(z1, vals, side="left").astype(np.int64)
-    cnts_r = np.searchsorted(z1, vals, side="right").astype(np.int64)
-    ok, a, b, c, d = _select_s1_valley_triple_nb(vals, cnts_l, cnts_r, ma, mb, tol)
-    return (a, b, c, d) if ok else None
+    effect = max(0.0, shares @ (log_ratio - explained))
+    error = math.sqrt((shares * shares) @ variance)
+    rate = 1.0 + d / 2.0
+    if effect and error:
+        a = effect / error - rate * error
+        log_bf = math.log(rate * error) + 0.5 * math.log(2 * math.pi) + log_ndtr(a) + 0.5 * a * a
+        effect *= expit(log_bf)
+    excess = rate * math.expm1(effect)
+    return dimension, excess / (1.0 + excess), np.exp(-log_ratio)
 
 
-def eval_s2_valley_pval(
-    z2_sorted: np.ndarray, quad: Optional[Tuple[float, float, float, float]]
-) -> float:
+def _uncertainty(quotient, volume, dimension, excess, reliability):
+    """Log volume of scale uncertainty after observing a quotient step.
+
+    For each centred block indicator, r is the fraction of its squared
+    norm retained by one step, i.e. its conditional chi-square contraction.
+    Average log volumes under the same walk, not uniformly over blocks.
     """
-    Exact finite-sample, distribution-free unimodality p-value on held-out S2 for one
-    S1-frozen 3-interval triple (a, b, c, d).
+    pi = volume / volume.sum()
+    inv = 1.0 / np.sqrt(volume)
+    walk = quotient.multiply(inv[:, None]).multiply(inv).tocsr()
+    # Q = walk - sqrt(pi) sqrt(pi)'. Its squared row norms are the row
+    # norms of walk squared minus pi. Only round-off can put r outside
+    # [0, 1]; below machine resolution the contraction is unresolvable.
+    norm2 = np.asarray(walk.multiply(walk).sum(axis=1)).ravel() - pi
+    retained = np.clip(norm2 / (1.0 - pi), np.finfo(float).eps, 1.0)
+    losses = np.log1p(excess * (1.0 - retained) / retained)
+    inflation = 0.5 * dimension * (pi @ losses)
+    # Effective contrast count sum_ij rel[i] Q[i,j]^2 rel[j], weighting each
+    # block's radial reliability by its own 1-step variance retention R_i so
+    # weakly retained heavy-tail cones cannot accumulate O(K) phantom witnesses.
+    rel = reliability * retained
+    a = rel * np.sqrt(pi)
+    witnesses = rel @ (walk.multiply(walk) @ rel)
+    witnesses += (pi @ rel) ** 2 - 2.0 * (a @ (walk @ a))
+    # The Poisson zero-witness probability discounts only *excess* volume;
+    # the reference likelihood itself is evaluated for each candidate pair.
+    if inflation == 0.0:
+        return -math.inf
+    log_excess = inflation + math.log(-math.expm1(-inflation))
+    return log_excess - max(0.0, witnesses)
 
-    Under ANY unimodal density f on R, the average density on the valley [b, c] satisfies
-    f_bar([b, c]) >= min(f_bar([a, b]), f_bar([c, d])), yielding exact union-intersection
-    binomial control max(BinomCDF(n_M; n_L + n_M, L_M/(L_L + L_M)),
-                         BinomCDF(n_M; n_M + n_R, L_M/(L_M + L_R))).
+
+def _contrasts(counts, means):
+    """Thin SVD on the constant-free row space of weighted centres.
+
+    The intercept is orthogonal to every mean difference. Reflect it onto
+    the first coordinate, omit that coordinate from the decomposition and
+    undo the reflection. A null singular value for the intercept could
+    otherwise dominate an almost noiseless contrast through roundoff.
     """
-    if quad is None:
-        return 1.0
-    a, b, c, d = quad
-    La, Lm, Ld = b - a, c - b, d - c
-    if La <= 0.0 or Lm <= 0.0 or Ld <= 0.0:
-        return 1.0
-    ia = int(np.searchsorted(z2_sorted, a, side="left"))
-    ib = int(np.searchsorted(z2_sorted, b, side="left"))
-    ic = int(np.searchsorted(z2_sorted, c, side="left"))
-    id_ = int(np.searchsorted(z2_sorted, d, side="right"))
-    n_l = max(0, ib - ia)
-    n_m = max(0, ic - ib)
-    n_r = max(0, id_ - ic)
-    if n_l + n_m == 0 or n_m + n_r == 0:
-        return 1.0
-    p_left = float(binom.cdf(n_m, n_l + n_m, Lm / (La + Lm)))
-    p_right = float(binom.cdf(n_m, n_m + n_r, Lm / (Lm + Ld)))
-    return max(p_left, p_right)
+    root = np.sqrt(counts)
+    normal = root.copy()
+    normal[0] += np.linalg.norm(root)
+    normal /= np.linalg.norm(normal)
+    table = root[:, None] * means
+    table -= np.outer(normal, 2.0 * (normal @ table))
+    u, singular, axes = np.linalg.svd(table[1:], full_matrices=False)
+    directions = np.vstack((np.zeros(len(singular)), u))
+    directions -= np.outer(normal, 2.0 * (normal @ directions))
+    return root, directions, singular**2 / (len(root) - 1), axes
 
 
-def schaefer_strimmer_fisher_axis(X_a: np.ndarray, X_b: np.ndarray) -> Optional[np.ndarray]:
+def _scale_field(parts, prior):
+    """One log variance at each original site of the quotient graph.
+
+    Work in the same count-weighted basis as the centre contrasts. An
+    additive constant (including choice of input units) projects out.
     """
-    Closed-form Schäfer-Strimmer (2005) shrunk-correlation pooled Fisher discriminant direction w*.
-    Coordinate-scale equivariant and strictly data-driven (zero tuning constants).
-    Uses the exact Woodbury matrix identity when n < D to avoid O(D^3) dense solves on wide matrices.
+    counts = np.array([part.count for part in parts])
+    scales = np.array([part.scatter.trace() + prior for part in parts]) / counts
+    field = np.log(scales)
+    field -= np.average(field, weights=counts)
+    return np.sqrt(counts) * field
+
+
+def _scale_distance(av, bv, a, b, rank):
+    """Gaussian affinity profiled over uncertainty in the two scales.
+
+    For latent variances u,v, pay the negative log affinity plus each
+    side's residual likelihood loss. Up to a common factor rank / 2,
+    minimize log cosh(log(u/v) / 2) + a f(av/u) + b f(bv/v), where
+    f(t) = t - 1 - log t. The objective is convex in log u, log v.
+    Its derivatives require av/u = 1 + t/(2a), bv/v = 1 - t/(2b),
+    t = (u-v)/(u+v). The root in (-1, 1) is the rationalized one.
     """
-    na, D = X_a.shape
-    nb = X_b.shape[0]
-    mu_a = X_a.mean(axis=0, dtype=np.float64)
-    mu_b = X_b.mean(axis=0, dtype=np.float64)
-    diff = mu_b - mu_a
-    norm_d = float(np.linalg.norm(diff))
-    if norm_d <= 0.0:
-        return None
-    Ra = X_a.astype(np.float64) - mu_a
-    Rb = X_b.astype(np.float64) - mu_b
-    R = np.vstack([Ra, Rb])
-    n = na + nb
-    if n <= 3:
-        return (diff / norm_d).astype(np.float64)
-
-    var = np.mean(R * R, axis=0)
-    pos_v = var[var > 0.0]
-    if len(pos_v) == 0:
-        return (diff / norm_d).astype(np.float64)
-    v_floor = float(np.min(pos_v)) * 1e-6
-    sd = np.sqrt(np.maximum(var, v_floor))
-    Z = R / sd[None, :]
-    diff_std = diff / sd
-
-    if n < D:
-        G = Z @ Z.T
-        diag_c = np.mean(Z * Z, axis=0)
-        sum_c_all2 = float(np.sum(G * G)) / float(n * n)
-        sum_c_diag2 = float(np.sum(diag_c * diag_c))
-        denom = max(sum_c_all2 - sum_c_diag2, 0.0)
-        z_row_n2 = np.sum(Z * Z, axis=1)
-        z_row_n4 = np.sum((Z * Z) ** 2, axis=1)
-        sum_z2z2_off = float(np.mean(z_row_n2 * z_row_n2 - z_row_n4))
-        sum_v_off = (sum_z2z2_off - denom) / float(max(n - 1, 1))
-        lam = 1.0 if denom <= 1e-15 else min(max(sum_v_off / denom, 0.0), 1.0)
-        if lam >= 1.0 - 1e-15:
-            w_std = diff_std
-        else:
-            lam_eff = max(lam, 1e-9)
-            alpha_w = (1.0 - lam_eff) / (lam_eff * float(n))
-            M_dual = np.eye(n, dtype=np.float64) + alpha_w * G
-            Zd = Z @ diff_std
-            w_std = (diff_std - alpha_w * (Z.T @ np.linalg.solve(M_dual, Zd))) / lam_eff
-    else:
-        C = (Z.T @ Z) / float(n)
-        Z2 = Z * Z
-        V_mat = ((Z2.T @ Z2) / float(n) - C * C) / float(max(n - 1, 1))
-        np.fill_diagonal(V_mat, 0.0)
-        C_off = C.copy()
-        np.fill_diagonal(C_off, 0.0)
-        denom = float(np.sum(C_off * C_off))
-        lam = 1.0 if denom <= 1e-15 else min(max(float(np.sum(V_mat)) / denom, 0.0), 1.0)
-        lam_eff = max(lam, 1e-9)
-        C_sh = (1.0 - lam_eff) * C + lam_eff * np.eye(D, dtype=np.float64)
-        w_std = np.linalg.solve(C_sh, diff_std)
-
-    w = w_std / sd
-    nw = float(np.linalg.norm(w))
-    if nw <= 0.0 or not math.isfinite(nw):
-        return (diff / norm_d).astype(np.float64)
-    return w / nw
+    # Normalize before forming the quadratic. The input unit cancels.
+    total = av + bv
+    x = av / total
+    y = bv / total
+    p = x / (2.0 * b)
+    q = y / (2.0 * a)
+    linear = 1.0 + p + q
+    gap = (av - bv) / total
+    t = 2.0 * gap / (linear + math.sqrt(linear**2 - 4.0 * (p - q) * gap))
+    first, second = t / (2.0 * a), -t / (2.0 * b)
+    la, lb = math.log1p(first), math.log1p(second)
+    shift = (math.log(av) - math.log(bv)) - (la - lb)
+    affinity = math.log1p(2.0 * math.sinh(0.25 * shift)**2)
+    return 0.5 * rank * (affinity + a * (first - la) + b * (second - lb))
 
 
-@njit(cache=True)
-def _heap_push(hk: np.ndarray, hv: np.ndarray, size: int, key: float, val: int) -> int:
-    i = size
-    hk[i] = key
-    hv[i] = val
-    while i > 0:
-        p = (i - 1) >> 1
-        if hk[i] < hk[p] or (hk[i] == hk[p] and hv[i] < hv[p]):
-            tk = hk[p]
-            tv = hv[p]
-            hk[p] = hk[i]
-            hv[p] = hv[i]
-            hk[i] = tk
-            hv[i] = tv
-            i = p
-        else:
-            break
-    return size + 1
+def _shape_moments(within, axes):
+    """Angular covariance and the energy outside the centre subspace.
 
-
-@njit(cache=True)
-def _heap_pop(hk: np.ndarray, hv: np.ndarray, size: int) -> Tuple[float, int, int]:
-    rk = hk[0]
-    rv = hv[0]
-    size -= 1
-    if size > 0:
-        hk[0] = hk[size]
-        hv[0] = hv[size]
-        i = 0
-        while True:
-            l = (i << 1) + 1
-            if l >= size:
-                break
-            r = l + 1
-            sm = l
-            if r < size and (hk[r] < hk[l] or (hk[r] == hk[l] and hv[r] < hv[l])):
-                sm = r
-            if hk[sm] < hk[i] or (hk[sm] == hk[i] and hv[sm] < hv[i]):
-                tk = hk[i]
-                tv = hv[i]
-                hk[i] = hk[sm]
-                hv[i] = hv[sm]
-                hk[sm] = tk
-                hv[sm] = tv
-                i = sm
-            else:
-                break
-    return rk, rv, size
-
-
-@njit(cache=True)
-def _bidir_dijkstra_sub_nb(
-    src: int,
-    dst: int,
-    ia1: np.ndarray,
-    ib1: np.ndarray,
-    indptr: np.ndarray,
-    indices: np.ndarray,
-    data: np.ndarray,
-    sub_stamp: np.ndarray,
-    dist_f: np.ndarray,
-    dist_b: np.ndarray,
-    par_f: np.ndarray,
-    par_b: np.ndarray,
-    stamp_f: np.ndarray,
-    stamp_b: np.ndarray,
-    hk_f: np.ndarray,
-    hv_f: np.ndarray,
-    hk_b: np.ndarray,
-    hv_b: np.ndarray,
-    stamp_arr: np.ndarray,
-) -> np.ndarray:
+    The squared Frobenius norm of the orthogonal remainder is precisely
+    the missing squared norm of the projection. Measure the remainder
+    directly, even when the projection carries essentially all the energy.
     """
-    Exact deterministic bidirectional Dijkstra shortest path restricted to the induced subgraph
-    ia1 union ib1 using timestamped preallocated workspace (zero CSR slicing or heap allocation).
-    Returns global S1 vertex indices [src, ..., dst], or empty array if disconnected.
+    d = len(within)
+    tensor = within / within.trace()
+    shape = axes @ tensor @ axes.T
+    off = mass = 0.0
+    if len(axes) < d:
+        omitted = tensor - axes.T @ shape @ axes
+        off = np.sum(omitted * omitted)
+        mass = omitted.trace()
+    tensor.flat[:: d + 1] -= 1.0 / d
+    anisotropy = np.sum(tensor * tensor)
+    return shape, off, anisotropy + mass / d
+
+
+@dataclass
+class _Background:
+    variance: float
+    rank: float
+    spectrum: np.ndarray
+    log_noise: float
+    root_counts: np.ndarray
+    directions: np.ndarray
+    power: np.ndarray
+    axes: np.ndarray
+    scale_field: np.ndarray
+
+    def _innovation(self, left, right):
+        """Measure the displacement unexplained by the other chart directions.
+
+        If M contains sqrt(count) times each proposed centre and b is a unit
+        contrast, M.T b is the displacement times sqrt(mass). Project b out
+        of M *before* using the other displacements to estimate covariance.
+        A one-rank inverse update evaluates this in the fixed basis of M.
+        """
+        a, b = left.count, right.count
+        mass = a * b / (a + b)
+        contrast = np.zeros_like(self.root_counts)
+        contrast[list(left.members)] = math.sqrt(mass) / a
+        contrast[list(right.members)] = -math.sqrt(mass) / b
+        contrast *= self.root_counts
+        projection = self.directions.T @ contrast
+        # A complete contrast basis has no orthogonal complement. Do not
+        # contaminate a vanishing denominator with a squared rounding error.
+        unexplained = 0.0
+        if len(projection) < len(contrast) - 1:
+            remainder = contrast - self.directions @ projection
+            unexplained = remainder @ remainder
+
+        scatter = left.scatter + right.scatter
+        d = len(scatter)
+        scatter.flat[:: d + 1] += 2.0 * self.variance / d
+        pair_scatter = scatter.copy()
+        trace = scatter.trace()
+        variance = trace / ((a + b) * self.rank)
+        square = np.sum(scatter * scatter)
+        spherical = trace**2 / (d * square)
+        # The orthogonal decomposition W = tr(W) I/d + W° gives the
+        # fractions of squared scatter explained by radial and directional
+        # variation. Charge only the latter to the other chart directions.
+        scatter.flat[:: d + 1] -= trace / d
+        directional = np.sum(scatter * scatter) / square
+        ratio = self.power / (variance + directional * self.power)
+        loss = directional * ratio
+        kept = variance / (variance + directional * self.power)
+        weights = projection**2
+        # The denominator is 1 - weights @ loss. Its positive expansion
+        # remains accurate when a contrast almost spans its own direction.
+        denominator = unexplained + weights @ kept
+        energy = (len(contrast) - 1) * (weights @ ratio) / denominator
+        increment = (weights @ (kept * loss)) / denominator
+        # A = v (v I + residual scatter)^{-1}. Under the reference,
+        # expected quadratic energy is tr(A). A fractional increase in
+        # variance has Fisher information tr(A^2) / 2. Compute both after
+        # the same rank-one downdate, including the unobserved directions.
+        untouched = d - len(kept)
+        dimension = untouched + kept.sum() + increment
+        second = (weights @ (kept**2 * loss)) / denominator
+        information = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
+        # Score of the held-out displacement under the other motion modes.
+        # A = v (vI + C)^-1. Choose isotropic Gaussian perturbations h in
+        # feature space with E||A h||² equal to one stationary variance
+        # per effective direction. The characteristic function of the
+        # linear score perturbation gives exp(-Var/2) per crossing.
+        displacement = self.axes @ (left.mean - right.mean)
+        delivered = displacement * (kept / denominator)
+        score2 = mass * (delivered @ delivered) / variance**2
+        jitter = self.variance / (2.0 * information * self.rank)
+        phase = jitter * score2
+
+        # Let S be the fixed within-region covariance, normalized by trace.
+        # For two standard normal vectors with cross-covariance H = I - A,
+        # the lag-one covariance of their S energies is 2 tr(S H S H).
+        # Compare to forgetting the orientation of the second observation
+        # (a uniformly rotated S has expectation I/d). The variance of
+        # either energy, before averaging, is 2/rank.
+        #
+        # Evaluate one MINUS the correlation. In the centre subspace
+        # write L for the projection of S and D for that of A. Then
+        # ||L||² - tr(L H L H) = 2 tr(D L²) - tr((D L)²), and similarly
+        # tr(L) - tr(L H²) = 2 tr(D L) - tr(D² L). Both subtractions
+        # retain at least half the first term because 0 <= D <= I.
+        # Evaluate energy-memory persistence using the current merged pair's
+        # own normalized scatter (rather than stale pre-merge proposal scatter).
+        pair_rank = trace**2 / square
+        shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
+        update = np.sqrt(kept * loss / denominator) * projection
+        response = kept[:, None] * shape + np.outer(update, update @ shape)
+        first = np.sum(response * shape)
+        final = np.sum(response * response.T)
+        full = pair_rank * (off + 2.0 * first - final)
+        repeated = kept @ response.diagonal() + update @ (response @ update)
+        radial = pair_rank * (radial_off + (2.0 * response.trace() - repeated) / d)
+
+        def log_time(lost):
+            # Markov projection onto energy: sum the two-sided correlation
+            # of the scalar walk. A round trip traverses both crossings.
+            tiny = np.finfo(float).tiny
+            gap = max(-math.expm1(-phase) + math.exp(-phase) * lost, tiny)
+            return math.log(max(2.0 - gap, tiny)) - math.log(gap)
+
+        duration = log_time(full) - log_time(radial)
+        # Information in the common scale, relative to a spherical cloud
+        # of the same dimension, is proportional to participation rank.
+        # Profile that scale over n residual units and one new contrast.
+        # Variance can only increase under the alternative.
+        excess = max(0.0, energy / dimension - 1.0)
+        units = a + b + 1
+        gain = units * math.log1p(excess / units) - math.log1p(excess)
+        evidence = information * spherical * gain
+        entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
+        # The contrast under study estimates a whole covariance change.
+        # Its Wishart mean-square error, relative to the squared matrix
+        # norm, is 1 + rank per independent residual. The other k-2
+        # contrasts need only log-scale estimates, with error 2/rank.
+        field = self.scale_field
+        risk = 1.0 + self.rank + 2.0 * (len(contrast) - 2) / self.rank
+        share = (contrast @ field)**2 / (field @ field + risk)
+        # For a symmetric covariance perturbation H, the information
+        # retained by A is tr(A H A H) / tr(H H). Averaging over an
+        # orthonormal basis of symmetric matrices gives this fraction.
+        visible = (dimension**2 + 2.0 * information) / (d * (d + 1))
+        missing = 1.0 - share * visible
+        noise = self.log_noise + math.log(missing)
+        cost = expit(-noise) * np.logaddexp(0.0, evidence - entropy) / mass
+        return cost, missing, noise, duration
+
+    def overlap(self, left, right, residual):
+        """Profile a shared geometry over the unknown origin of a jump.
+
+        The log affinities are in units of unrelated profiles. If a jump
+        comes from motion along a continuous chart, location can be
+        arbitrary. The relative weight of a scale observation
+        depends on the energy aligned with the step and the missing scale
+        information. If the centres are informative,
+        the full location-and-scale affinity is observable. Profile the
+        mixing probability: the maximum of a linear mixture is attained
+        at an endpoint. Both use the same estimated scale discrepancy.
+        """
+        # Fitting the centre spends one degree of freedom. Add one prior
+        # observation at the mean squared radius, for m-1+1 = m in total.
+        av = (left.scatter.trace() + self.variance) / left.count
+        bv = (right.scatter.trace() + self.variance) / right.count
+        spread = av + bv
+        scale = (left.mean @ left.mean + right.mean @ right.mean) / spread
+        delta = left.mean - right.mean
+        distance = 0.25 * self.rank * (delta @ delta) / spread
+        shape = _scale_distance(av, bv, left.count, right.count, self.rank)
+        # Reciprocal RMS affinity of independent centres with this spectrum.
+        background = 0.25 * np.log1p(self.rank * scale * self.spectrum).sum()
+        fraction = scale / (1.0 + scale)
+        information = 0.5 * self.rank * fraction * fraction
+        log_precision = math.log(information) - math.log1p(information) if information else -math.inf
+        resolved = log_precision + background - distance - shape
+        # The odds of an unresolved scale on a chart are the energy
+        # orthogonal to the observed step relative to the unit energy
+        # along it: C*R - 1. Condition these odds and the uncertainty
+        # volume on exactly the same missing fraction. Only the
+        # unresolved part is neutral to a change of scale.
+        innovation, missing, noise, duration = self._innovation(left, right)
+        odds = residual * missing
+        log_odds = math.log(odds) if odds else -math.inf
+        chart = np.logaddexp(log_odds, -shape) - math.log1p(odds)
+        # An observed jump pays the full unexplained displacement. Along
+        # a chart only the aligned rate is observable; averaging its
+        # survival over unit exponential time gives 1 / (1 + rate).
+        resolved -= innovation
+        chart += duration - math.log1p(innovation / (1.0 + residual))
+        return np.logaddexp(noise, max(resolved, chart))
+
+
+def _background(x, eigenvalues, labels, owner, quotient, volume):
+    parts = [None] * len(volume)
+    for i, block in _blocks(x, labels, owner):
+        mean = block.mean(axis=0)
+        delta = block - mean
+        part = _Moments(len(block), mean, delta.T @ delta)
+        parts[i] = part if parts[i] is None else parts[i].join(part)
+    # One prior observation from the stationary quotient. Conditional on an
+    # edge, draw one observation at each endpoint. Half their expected
+    # squared distance equals within-block variance plus between-block
+    # displacement energy. A remote population cannot inflate a local
+    # scale just by translating away from all its neighbours.
+    means = np.stack([part.mean for part in parts])
+    variance = np.asarray([part.scatter.trace() / part.count for part in parts])
+    i, j, weight = _edges(quotient)
+    delta = means[i] - means[j]
+    between = weight @ np.einsum("ij,ij->i", delta, delta)
+    radius2 = (volume @ variance + 0.5 * between) / volume.sum()
+    d = len(eigenvalues)
+    within = sum(part.scatter for part in parts)
+    within.flat[:: d + 1] += radius2 / d
+    rank = within.trace()**2 / np.sum(within * within)
+    spectrum = eigenvalues + radius2 / d
+    spectrum /= spectrum.sum()
+    radial = _radial_noise(x, labels, owner, parts, within, quotient, volume)
+    uncertainty = _uncertainty(quotient, volume, *radial)
+    for i, part in enumerate(parts):
+        part.members = (i,)
+    factors = _contrasts([part.count for part in parts], means)
+    field = _scale_field(parts, radius2)
+    return parts, _Background(radius2, rank, spectrum, uncertainty, *factors, field)
+
+
+def _dot(x, y):
+    return np.einsum("i,i->", x, y)
+
+
+def _voltage(energy, injection, n):
+    """Solve the pair's unit-current problem without subtracting near equals.
+
+    If c is the indicator of the left block, a=Lc and C=c'Lc, eliminating
+    the voltage jump along c gives the two-null-mode problem
+
+        (L - aa'/C) z = g - a/C,     C R = 1 + C (g - a/C)' z.
+
+    Thus even a cut C far below machine precision relative to vertex degree
+    is represented explicitly. C is never added to, then subtracted from, a
+    within-block sum. In scaled coordinates the remaining null directions
+    are the two degree-weighted block constants.
     """
-    st_a = stamp_arr[0] + 1
-    st_b = st_a + 1
-    stamp_arr[0] = st_b
-    for i in range(len(ia1)):
-        sub_stamp[ia1[i]] = st_a
-    for i in range(len(ib1)):
-        sub_stamp[ib1[i]] = st_b
+    crossing = energy[:n, n:]
+    conductance = float(crossing.sum())
+    left = np.asarray(crossing.sum(axis=1)).ravel() / conductance
+    right = np.asarray(crossing.sum(axis=0)).ravel() / conductance
+    boundary = np.concatenate((left, -right))
+    degree = np.asarray(energy.sum(axis=1)).ravel()
+    inv = 1.0 / np.sqrt(degree)
+    column = (boundary * math.sqrt(conductance)) * inv
+    first = np.sqrt(degree[:n] / degree[:n].sum())
+    second = np.sqrt(degree[n:] / degree[n:].sum())
 
-    # Fast check for any positive-weight cross-edge between ia1 and ib1
-    has_cross = False
-    if len(ia1) <= len(ib1):
-        for i in range(len(ia1)):
-            u = ia1[i]
-            for e in range(indptr[u], indptr[u + 1]):
-                if sub_stamp[indices[e]] == st_b:
-                    has_cross = True
-                    break
-            if has_cross:
-                break
-    else:
-        for i in range(len(ib1)):
-            u = ib1[i]
-            for e in range(indptr[u], indptr[u + 1]):
-                if sub_stamp[indices[e]] == st_a:
-                    has_cross = True
-                    break
-            if has_cross:
-                break
-    if not has_cross:
-        return np.empty(0, dtype=np.int32)
+    def project(x):
+        x[:n] -= first * _dot(first, x[:n])
+        x[n:] -= second * _dot(second, x[n:])
+        return x
 
-    if src == dst:
-        out = np.empty(1, dtype=np.int32)
-        out[0] = src
-        return out
-
-    stamp_f[src] = st_a
-    dist_f[src] = 0.0
-    par_f[src] = -1
-    stamp_b[dst] = st_a
-    dist_b[dst] = 0.0
-    par_b[dst] = -1
-
-    sz_f = _heap_push(hk_f, hv_f, 0, 0.0, src)
-    sz_b = _heap_push(hk_b, hv_b, 0, 0.0, dst)
-    best_d = np.inf
-    meet = -1
-
-    while sz_f > 0 and sz_b > 0:
-        if hk_f[0] + hk_b[0] >= best_d:
-            break
-        if hk_f[0] <= hk_b[0]:
-            du, u, sz_f = _heap_pop(hk_f, hv_f, sz_f)
-            if du > dist_f[u]:
-                continue
-            for e in range(indptr[u], indptr[u + 1]):
-                v = indices[e]
-                sv = sub_stamp[v]
-                if sv != st_a and sv != st_b:
-                    continue
-                nd = du + data[e]
-                if stamp_f[v] != st_a or nd < dist_f[v] or (nd == dist_f[v] and du < nd and u < par_f[v]):
-                    stamp_f[v] = st_a
-                    dist_f[v] = nd
-                    par_f[v] = u
-                    sz_f = _heap_push(hk_f, hv_f, sz_f, nd, v)
-                    if stamp_b[v] == st_a:
-                        tot = nd + dist_b[v]
-                        if tot < best_d or (tot == best_d and v < meet):
-                            best_d = tot
-                            meet = v
-        else:
-            du, u, sz_b = _heap_pop(hk_b, hv_b, sz_b)
-            if du > dist_b[u]:
-                continue
-            for e in range(indptr[u], indptr[u + 1]):
-                v = indices[e]
-                sv = sub_stamp[v]
-                if sv != st_a and sv != st_b:
-                    continue
-                nd = du + data[e]
-                if stamp_b[v] != st_a or nd < dist_b[v] or (nd == dist_b[v] and du < nd and u < par_b[v]):
-                    stamp_b[v] = st_a
-                    dist_b[v] = nd
-                    par_b[v] = u
-                    sz_b = _heap_push(hk_b, hv_b, sz_b, nd, v)
-                    if stamp_f[v] == st_a:
-                        tot = dist_f[v] + nd
-                        if tot < best_d or (tot == best_d and v < meet):
-                            best_d = tot
-                            meet = v
-
-    if meet < 0 or not math.isfinite(best_d):
-        return np.empty(0, dtype=np.int32)
-
-    len_f = 0
-    cur = meet
-    while cur != -1:
-        len_f += 1
-        cur = par_f[cur]
-    len_b = 0
-    cur = par_b[meet]
-    while cur != -1:
-        len_b += 1
-        cur = par_b[cur]
-
-    path = np.empty(len_f + len_b, dtype=np.int32)
-    cur = meet
-    idx = len_f - 1
-    while cur != -1:
-        path[idx] = cur
-        cur = par_f[cur]
-        idx -= 1
-    cur = par_b[meet]
-    idx = len_f
-    while cur != -1:
-        path[idx] = cur
-        cur = par_b[cur]
-        idx += 1
-    return path
+    r = project(inv * (injection - boundary))
+    direction = r.copy()
+    solution = np.zeros_like(r)
+    rr = _dot(r, r)
+    tolerance = np.finfo(float).eps * rr
+    value = 0.0
+    while rr > tolerance:
+        product = direction - inv * (energy @ (inv * direction))
+        product -= column * _dot(column, direction)
+        project(product)
+        curvature = _dot(direction, product)
+        if not curvature > 0.0:
+            raise ArithmeticError("The connected diffusion operator lost positive curvature.")
+        step = rr / curvature
+        value += conductance * step * rr
+        solution += step * direction
+        r -= step * product
+        project(r)
+        update = _dot(r, r)
+        direction *= update / rr
+        direction += r
+        rr = update
+    # Voltage multiplied by C; subtracting a single global constant is free.
+    voltage = solution * inv * conductance
+    voltage[:n] += 1.0 - _dot(boundary, voltage)
+    return voltage, value, conductance
 
 
-@njit(cache=True)
-def _project_polyline_nb(
-    X: np.ndarray, knots: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+@njit(cache=True, nogil=True)
+def _contour_areas(ip, js, weights, order):
+    """All prefix cut areas in voltage order, using only positive sums.
+
+    An edge at ranks i < j contributes to the interval [i, j). Decompose
+    each interval into disjoint nodes of a segment tree and propagate the
+    weights to its leaves. No subtraction of two large sums can erase a
+    weak link. Leaves 0..n-2 are the n-1 possible boundaries.
     """
-    Project rows of X onto the unclamped-end-ray Euclidean polyline defined by `knots`.
-    Returns (s [n], r_perp [n], s_knots [K]).
-    """
-    n, D = X.shape
-    K = knots.shape[0]
-    n_seg = K - 1
-    segs = np.empty((n_seg, D), dtype=np.float64)
-    seg_l = np.empty(n_seg, dtype=np.float64)
-    seg_l2 = np.empty(n_seg, dtype=np.float64)
-    s_knots = np.empty(K, dtype=np.float64)
-    s_knots[0] = 0.0
-    for k in range(n_seg):
-        l2 = 0.0
-        for d in range(D):
-            sd = knots[k + 1, d] - knots[k, d]
-            segs[k, d] = sd
-            l2 += sd * sd
-        seg_l2[k] = l2
-        sl = math.sqrt(l2)
-        seg_l[k] = sl
-        s_knots[k + 1] = s_knots[k] + sl
-
-    s_out = np.empty(n, dtype=np.float64)
-    r_out = np.empty(n, dtype=np.float64)
+    n = len(order)
+    rank = np.empty(n, np.int64)
+    for i, vertex in enumerate(order):
+        rank[vertex] = i
+    tree = np.zeros(2 * n)
     for i in range(n):
-        best_d2 = np.inf
-        best_s = 0.0
-        for k in range(n_seg):
-            dot = 0.0
-            for d in range(D):
-                dot += (X[i, d] - knots[k, d]) * segs[k, d]
-            t = dot / seg_l2[k]
-            if n_seg == 1:
-                pass
-            elif k == 0:
-                if t > 1.0:
-                    t = 1.0
-            elif k == n_seg - 1:
-                if t < 0.0:
-                    t = 0.0
-            else:
-                if t < 0.0:
-                    t = 0.0
-                elif t > 1.0:
-                    t = 1.0
-            d2 = 0.0
-            for d in range(D):
-                res = (X[i, d] - knots[k, d]) - t * segs[k, d]
-                d2 += res * res
-            if d2 < best_d2:
-                best_d2 = d2
-                best_s = s_knots[k] + t * seg_l[k]
-        s_out[i] = best_s
-        r_out[i] = math.sqrt(max(best_d2, 0.0))
-    return s_out, r_out, s_knots
+        v = order[i]
+        for p in range(ip[v], ip[v + 1]):
+            j = rank[js[p]]
+            if j <= i:
+                continue
+            lo, hi = n + i, n + j
+            while lo < hi:
+                # Odd endpoints contribute a boundary node. Deposit zero
+                # for aligned endpoints to avoid two branches per level.
+                tree[lo] += (lo & 1) * weights[p]
+                tree[hi - 1] += (hi & 1) * weights[p]
+                lo = (lo + 1) >> 1
+                hi >>= 1
+    for i in range(1, n):
+        tree[2 * i] += tree[i]
+        tree[2 * i + 1] += tree[i]
+    return tree[n:-1]
 
 
-def _dedup_knots(knots: np.ndarray) -> Optional[np.ndarray]:
-    """Drop degenerate near-coincident interior knots while always preserving both endpoints."""
-    K = len(knots)
-    if K < 2:
-        return None
-    seg_l = np.linalg.norm(knots[1:] - knots[:-1], axis=1)
-    total_l = float(np.sum(seg_l))
-    if total_l <= 0.0:
-        return None
-    min_seg = 1e-3 * total_l / float(K)
-    keep = [0]
-    for k in range(1, K - 1):
-        if float(np.linalg.norm(knots[k] - knots[keep[-1]])) > min_seg:
-            keep.append(k)
-    if float(np.linalg.norm(knots[-1] - knots[keep[-1]])) <= min_seg and len(keep) > 1:
-        keep[-1] = K - 1
-    else:
-        keep.append(K - 1)
-    if len(keep) < 2:
-        return None
-    out = np.ascontiguousarray(knots[keep], dtype=np.float64)
-    if float(np.min(np.linalg.norm(out[1:] - out[:-1], axis=1))) <= 0.0:
-        return None
-    return out
+def _interface(variation, voltage, current, volumes, mass, resistance, cut):
+    """Return the best aligned perimeter divided by mean transported charge.
 
-
-class GeodesicWorkspace:
-    """Reusable preallocated scratch buffers for bidirectional Dijkstra on a fixed S1 graph."""
-
-    def __init__(self, n_nodes: int, nnz: int) -> None:
-        heap_cap = max(int(nnz) + 4, 2 * n_nodes + 4)
-        self.sub_stamp = np.zeros(n_nodes, dtype=np.int64)
-        self.dist_f = np.empty(n_nodes, dtype=np.float64)
-        self.dist_b = np.empty(n_nodes, dtype=np.float64)
-        self.par_f = np.empty(n_nodes, dtype=np.int32)
-        self.par_b = np.empty(n_nodes, dtype=np.int32)
-        self.stamp_f = np.zeros(n_nodes, dtype=np.int64)
-        self.stamp_b = np.zeros(n_nodes, dtype=np.int64)
-        self.hk_f = np.empty(heap_cap, dtype=np.float64)
-        self.hv_f = np.empty(heap_cap, dtype=np.int32)
-        self.hk_b = np.empty(heap_cap, dtype=np.float64)
-        self.hv_b = np.empty(heap_cap, dtype=np.int32)
-        self.stamp_arr = np.zeros(1, dtype=np.int64)
-
-
-def fermat_principal_curve_arclength(
-    W1: sp.csr_matrix,
-    C1: sp.csr_matrix,
-    X1_64: np.ndarray,
-    ia1: np.ndarray,
-    ib1: np.ndarray,
-    X2_sub64: np.ndarray,
-    ws: GeodesicWorkspace,
-    q_tube: float = 0.25,
-) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    The unit injection gives the contrast F across each voltage level. Its
+    correlation squared with the original indicator is F² mass / level_mass.
+    The two-way alignment (F * correlation)² discounts a spurious small
+    contour, with no lower bound on either population's size. Include the
+    input boundary in the same minimization; there both factors are one.
     """
-    Isometric central-tube arc-length projection along a Fermat-geodesic-initialized
-    Hastie-Stuetzle (1989) principal curve, evaluated identically across all connected pairs.
+    order = np.argsort(voltage, kind="stable")
+    width = np.diff(voltage[order])
+    flow = -np.cumsum(current[order])[:-1]
+    mean_flow = _dot(flow * flow, width) / resistance
+    degree = volumes[order]
+    prefix = np.cumsum(degree)[:-1]
+    suffix = np.cumsum(degree[::-1])[-2::-1]
+    level_mass = prefix * suffix / (prefix + suffix)
+    alignment = flow**4 * mass / level_mass
+    area = _contour_areas(variation.indptr, variation.indices, variation.data, order)
+    # Only distinct voltage levels define an indicator. A level of zero
+    # contrast has infinite cost, by continuity.
+    use = (width > 0) & (alignment > 0)
+    best = np.min(area[use] / alignment[use], initial=cut)
+    return best / mean_flow
 
-    1. Picks canonical centroid-nearest points (sample medoids) x_A in A_1 and x_B in B_1 (tie-break by S1 index).
-    2. Traces the exact shortest Fermat geodesic (edge cost d_uv^2, alpha = 2) on the induced
-       subgraph W1[A_1 U B_1] via bidirectional Dijkstra. Returns None if disconnected (caller
-       certifies directly along the Fisher axis w*).
-    3. Denoises interior vertices via W1-weighted subgraph averaging (pinning x_A in A_1 and
-       x_B in B_1), applies 4 passes of endpoint-pinned 1D Laplacian smoothing, and resamples
-       K <= 21 knots at equal Euclidean arc length (eliminating equal-count knot erasure on
-       imbalanced pairs and 2-to-1 spectral folding on closed loops).
-    4. Runs 2 iterations of Hastie-Stuetzle (1989) principal-curve refinement over the median
-       inner tube (r_perp <= max(q_0.50(r_A), q_0.50(r_B))), pulling knots to local cross-section
-       centroids while keeping the two endpoint knots confined to their own side's bin mean (when >= 3 points) and preserving single-arc topology.
-    5. Restricts the 1D density check to the S1-frozen central quartile tube
-       r_perp(x) <= max(q_0.25(r_A), q_0.25(r_B)) on the unclamped Euclidean polyline.
+
+def _merge(w, energy, variation, left, right, background, a, b, log_clock):
+    """One heat-content comparison for every pair of adjacent blocks."""
+    rows = np.concatenate((left, right))
+    n = len(left)
+    volume = np.asarray(w[rows][:, rows].sum(axis=1)).ravel()
+    va, vb = volume[:n].sum(), volume[n:].sum()
+    mass = va * vb / (va + vb)
+    current = volume.copy()
+    current[:n] /= va
+    current[n:] /= -vb
+    voltage, residual, scale = _voltage(energy[rows][:, rows], current, n)
+    log_support = background.overlap(a, b, residual)
+    area = variation[rows][:, rows]
+    cut = area[:n, n:].sum()
+    perimeter = _interface(area, voltage, current, volume, mass, 1.0 + residual, cut)
+    # R = (1 + residual) / scale. Work in log units, even when the
+    # reciprocal of the boundary's conductance would be enormous.
+    log_time = math.log1p(residual) - math.log(scale) + log_clock
+    return log_time + 2.0 * math.log(perimeter) + log_support >= math.log(mass / 3.0)
+
+
+def _frontier(links, volume):
+    """Yield the maximum-contact spanning forest in decreasing score order.
+
+    Ranking by cut² / (V_i + V_j) gives the squared contact current per
+    incident volume. Keep direct contacts unless a path of stronger ones
+    already joins their endpoints (Kruskal's algorithm).
     """
-    na1 = len(ia1)
-    nb1 = len(ib1)
-    m1 = na1 + nb1
-    D = X1_64.shape[1]
+    parent = list(range(len(links)))
 
-    Xa = X1_64[ia1]
-    Xb = X1_64[ib1]
-    mu_a = Xa.mean(axis=0)
-    mu_b = Xb.mean(axis=0)
-    da = Xa - mu_a[None, :]
-    db = Xb - mu_b[None, :]
-    src = int(ia1[int(np.lexsort((ia1, np.einsum("ij,ij->i", da, da)))[0])])
-    dst = int(ib1[int(np.lexsort((ib1, np.einsum("ij,ij->i", db, db)))[0])])
+    def root(i):
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
 
-    path = _bidir_dijkstra_sub_nb(
-        src, dst, ia1, ib1,
-        C1.indptr.astype(np.int32, copy=False),
-        C1.indices.astype(np.int32, copy=False),
-        C1.data,
-        ws.sub_stamp, ws.dist_f, ws.dist_b, ws.par_f, ws.par_b,
-        ws.stamp_f, ws.stamp_b, ws.hk_f, ws.hv_f, ws.hk_b, ws.hv_b,
-        ws.stamp_arr,
-    )
-    if len(path) < 2:
-        return None
+    edges = []
+    for i, row in enumerate(links):
+        for j, cut in row.items():
+            if i < j:
+                weight = cut / math.sqrt(volume[i] + volume[j])
+                edges.append((-weight, i, j))
+    for _, i, j in sorted(edges):
+        a, b = root(i), root(j)
+        if a != b:
+            parent[a] = b
+            yield i, j
 
-    # sub_stamp currently holds st_a for ia1 and st_b for ib1 from _bidir_dijkstra_sub_nb
-    st_b = int(ws.stamp_arr[0])
-    st_a = st_b - 1
-    sub_stamp = ws.sub_stamp
-    w_indptr = W1.indptr
-    w_indices = W1.indices
-    w_data = W1.data
 
-    mp = len(path)
-    pts = np.empty((mp, D), dtype=np.float64)
-    for j in range(mp):
-        v = int(path[j])
-        lo, hi = int(w_indptr[v]), int(w_indptr[v + 1])
-        acc = X1_64[v].copy()
-        wsum = 1.0
-        if hi > lo:
-            nbs = w_indices[lo:hi]
-            ws_v = w_data[lo:hi]
-            sv = sub_stamp[nbs]
-            if j == 0:
-                mask = sv == st_a
-            elif j == mp - 1:
-                mask = sv == st_b
-            else:
-                mask = (sv == st_a) | (sv == st_b)
-            if np.any(mask):
-                acc += ws_v[mask] @ X1_64[nbs[mask]]
-                wsum += float(ws_v[mask].sum())
-        pts[j] = acc / wsum
-
-    if mp >= 3:
-        for _ in range(4):
-            nxt = pts.copy()
-            nxt[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
-            pts = nxt
-
-    seg_l = np.linalg.norm(pts[1:] - pts[:-1], axis=1)
-    total_l = float(np.sum(seg_l))
-    if total_l <= 0.0:
-        return None
-    cum = np.concatenate([[0.0], np.cumsum(seg_l)])
-
-    K_res = min(21, max(2, mp))
-    s_tgt = np.linspace(0.0, total_l, K_res)
-    knots = np.empty((K_res, D), dtype=np.float64)
-    knots[0] = pts[0]
-    knots[-1] = pts[-1]
-    j = 0
-    for k in range(1, K_res - 1):
-        st = s_tgt[k]
-        while j < mp - 2 and cum[j + 1] < st:
-            j += 1
-        dl = cum[j + 1] - cum[j]
-        if dl > 0.0:
-            knots[k] = pts[j] + ((st - cum[j]) / dl) * (pts[j + 1] - pts[j])
+def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
+    """Merge the strongest unsupported contact, then update the quotient graph."""
+    group = _groups(z)
+    k = len(group)
+    quotient = contract(w, z)
+    volume = np.asarray(quotient.sum(axis=1)).ravel()
+    links = [dict() for _ in group]
+    for i, j, value in zip(*_edges(quotient)):
+        if i != j:
+            links[i][j] = value
+    if not any(links):
+        return z, 0  # no adjacent pair anywhere in the graph
+    parts, background = _background(x, eigenvalues, z, owner, quotient, volume)
+    log_clock = math.log(clock)
+    generation = list(range(k))
+    accepted = set()
+    comparisons = 0
+    while True:
+        for i, j in _frontier(links, volume):
+            identity = (generation[i], generation[j])
+            if identity in accepted:
+                continue
+            comparisons += 1
+            if _merge(w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock):
+                break
+            accepted.add(identity)
         else:
-            knots[k] = pts[j]
-
-    knots = _dedup_knots(knots)
-    if knots is None:
-        return None
-
-    X1_sub = np.ascontiguousarray(np.vstack([Xa, Xb]), dtype=np.float64)
-    is_a = np.zeros(m1, dtype=np.bool_)
-    is_a[:na1] = True
-
-    # Two iterations of Hastie-Stuetzle (1989) median-tube principal-curve refinement
-    for _ in range(2):
-        s1, r1, sk = _project_polyline_nb(X1_sub, knots)
-        r_loc = max(float(np.quantile(r1[:na1], 0.50)), float(np.quantile(r1[na1:], 0.50)))
-        in_r = r1 <= r_loc
-        K = len(knots)
-        new_k = knots.copy()
-        for k in range(K):
-            lo = -np.inf if k == 0 else 0.5 * (sk[k - 1] + sk[k])
-            hi = np.inf if k == K - 1 else 0.5 * (sk[k] + sk[k + 1])
-            mk = in_r & (s1 >= lo) & (s1 <= hi)
-            if k == 0:
-                mk &= is_a
-            elif k == K - 1:
-                mk &= ~is_a
-            if int(mk.sum()) >= 3:
-                new_k[k] = X1_sub[mk].mean(axis=0)
-        refined = _dedup_knots(new_k)
-        if refined is None:
             break
-        knots = refined
 
-    s1, r1, _ = _project_polyline_nb(X1_sub, knots)
-    s2, r2, _ = _project_polyline_nb(X2_sub64, knots)
-    r_thr = max(float(np.quantile(r1[:na1], q_tube)), float(np.quantile(r1[na1:], q_tube)))
-    return s1[:na1][r1[:na1] <= r_thr], s1[na1:][r1[na1:] <= r_thr], s2[r2 <= r_thr]
+        # The score depends only on the two blocks, their induced edges and
+        # frozen population moments. Other pairs' cached decisions stay valid.
+        generation[i] = k + comparisons
+        group[i] = np.concatenate((group[i], group[j]))
+        group[j] = None
+        parts[i] = parts[i].join(parts[j])
+        parts[j] = None
+        volume[i] += volume[j]
+        del links[i][j]
+        del links[j][i]
+        for t, weight in links[j].items():
+            del links[t][j]
+            links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
+        links[j].clear()
+
+    result = np.empty_like(z)
+    for label, rows in enumerate(r for r in group if r is not None):
+        result[rows] = label
+    return result, comparisons
+
+
+def _edges(quotient):
+    terms = quotient.tocoo()
+    return terms.row, terms.col, terms.data

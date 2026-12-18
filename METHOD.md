@@ -1,0 +1,473 @@
+# How FISSURE 0.7 infers a partition
+
+FISSURE asks whether a narrow band of contacts separates two populations or lies inside one continuous population. It compares **how much can cross the band** with **how long it takes to forget which side a point came from**. Two well-mixed clouds joined by a few links can have the same crossing rate as a thin tube. In the tube, points far from the cut also take a long time to reach it. The comparison uses that difference.
+
+1. Build a reversible graph in the input coordinates. Each site represents an observed mass, not a uniform sample of rows.
+2. Search for connected pieces. This stage proposes boundaries; it does not decide that a population exists.
+3. Compare adjacent pieces using the same equation at every size. Merge one pair, update its contacts and repeat. No reference labels, requested group count or validation split enters the fit.
+4. Order the remaining groups into a hierarchy. A cut can join groups, never split a fitted group. A new query does not change the fit.
+
+## The decision in one line
+
+For an adjacent pair, let $M$ be the reduced mass, $R$ the effective resistance, $P$ the perimeter per transported unit, $J$ the time correction for unequal steps, and $B$ the relative support for a common population. **Merge if**
+
+$$
+3 J R P^2 B \;\ge\; M.
+$$
+
+The left side is large if transport takes a long time even after allowing for a narrow cut, or if the observations on both sides look alike. A narrow cut alone is not enough to separate a group. This is a dimensionless model comparison, **not** a p-value. The diffusion identities below are exact; the reference process, the local search and the profile model are choices. In particular, calibration on examples does not give a false-positive guarantee on all distributions.
+
+## The empirical measure
+
+Write $N$ for the row count, $D$ for the input dimension, $d$ for the numerical affine rank and $n$ for the number of graph sites. One row is one observation. Repeated coordinates have one address with their full count. The only fit on a single support location has one group.
+
+[The row index](src/fissure/_support.py) subtracts the midpoint of each column's range, divides all columns by **one** maximum absolute deviation and then centers the matrix. This avoids both implicit feature scaling and the loss of small distances to a common offset. A constant table uses a unit divisor. The sum of the normalized binary64 inputs is exact before the final division: split mantissas into two 30-bit parts, count in signed integers by exponent, then combine in arbitrary precision. Sort on squared radius, then the full row. Packed prefixes only expedite sorting; resolve ties by the actual values.
+
+If $X$ is the centered matrix, repeated QR reductions preserve $X^T X$ without forming that product. Use the singular values of the final rectangular factor, or the original short, wide matrix. Keep $s_i>\epsilon\min(N,D)s_1$, where $\epsilon$ is the binary64 machine precision. This is a rank convention on the reduced problem, not a choice of explained variance. Neighbors use the original normalized coordinates. The statistical comparison uses all retained directions. The representation supplied by the caller still matters.
+
+### When the graph cannot address every location
+
+A packed unsigned 16-bit neighbor address has $C=65{,}536$ values. This is a memory choice, **not a statistical resolution**. Up to that many distinct points, every point has its own site. Above it, FISSURE approximates the support as follows.
+
+* Put $h=\lfloor\sqrt C\rfloor$ seeds at the mid-quantiles of the ordered distinct locations. This balances the two levels at roughly $h$ locations per seed. Associate every other location with its nearest seed.
+* For the remaining locations, let $g(i)$ be the seed, $l_i$ the squared distance to it, $n_g$ the number in cell $g$, and $G$ the number of nonempty cells. The projection onto cell intercepts has diagonal $1/n_{g(i)}$ and rank $G$. The residual squared-distance column is orthogonal to those intercepts. Give each nonzero projector unit total mass:
+
+$$
+w_i=\frac{1}{G n_{g(i)}}+
+\frac{(l_i-\bar l_{g(i)})^2}{\sum_j(l_j-\bar l_{g(j)})^2}.
+$$
+
+* Omit the second term when its column is zero. Choose $t$ so that $\sum_i t w_i/(1+t w_i)=C-h$. The sum is increasing and concave. Newton iteration from the tangent at zero approaches the root from below. Integrate the resulting masses at half-integers in the cumulative order. Weights below one prevent duplicate seats. This is deterministic quadrature; the approximate radii and weights alone use binary32.
+* Assign **each** location to its closest chosen site. Replace each site by the mean of all its original rows and retain the original assignment. Canonically order the means. Keep a site ID per row; use all raw observations in later block statistics. There is no second assignment after moving the sites.
+
+The approximation can mix two populations in one cell. No subsequent merge can undo that loss. A rare population need not get a site. Tests just below and above $C$ are useful, but cannot prove invariance to the capacity.
+
+[Neighbor search](src/fissure/_knn.py) ranks by direct squared distance and then by the reference index. The CPU heap searches all sites. For repeated one-site assignments, it uses a spatial ordering and coordinate boxes. For a query $x$ and a box $[l,u]$,
+
+$$
+\sum_j\max(l_j-x_j,x_j-u_j,0)^2 \le \Vert x-y\Vert^2\quad (y\in[l,u]).
+$$
+
+The same feature order and monotone, nonnegative arithmetic preserve this lower bound. One actual site per box supplies upper bounds. Prune only on strict inequality: an equally near site may have a lower index. CUDA uses batched binary64 products, reorders a shortlist by direct distances and checks the gap to the next site against a forward-error estimate. It re-ranks an ambiguous row against the full reference with the CPU heap. These are ways to compute a neighborhood, not separate clustering models.
+
+## What counts as contact
+
+[The graph](src/fissure/_graph.py) uses Euclidean radii $r_{ij}$, with $j$ indexing neighbor order in this paragraph. Fit a local inverse dimension at $p=\min(n-1,\lceil 2\log n\rceil)$. For uniform points in a ball of intrinsic dimension $d_{\ast}$, $\log(R/r)$ is exponential with mean $1/d_{\ast}$. Average $\log(r_{ip}/r_{ij})$ over sites and ranks $j<p$. Constrain the estimate to $[1/d,1]$; use $1/d$ if there is no interior rank. As the pilot covers the support, replace the same fraction $p/(n-1)$ of the estimate by $1/d$. Call the result $\eta$.
+
+The pilot mass $k_0=2\log n$ sets the empty-ball probability $e^{-k_0}=n^{-2}$ in a homogeneous Poisson model. A union bound over $n$ such balls gives $1/n$. This motivates the mass, not a connectivity theorem. Equate relative variance $k_0/k$ to a first-order boundary term $(k/n)^\eta$. This gives
+
+$$
+b=\min\left(n-1,\ k_0(n/k_0)^{\eta/(1+\eta)}\right),\qquad k=\lceil b\rceil.
+$$
+
+Let $x_i$ be the sites, $c_i$ their counts, $p_i=c_i/N$, $\delta_i=x_i-x_{i1}$ the displacement to the nearest other site and $\rho_i=\Vert \delta_i\Vert$. The heat kernel compares the excess squared distance over $\rho_i^2$. Its local scale is the median excess, limited by what a single occupied step can resolve.
+
+To compute that limit, take the midpoint $m$ of two independent draws from the centered site measure with covariance $\Sigma$. The difference of squared distances to $m$ is $\Delta_i-2\delta_i^T m$, where $\Delta_i=\Vert x_i\Vert^2-\Vert x_{i1}\Vert^2$. Since $\mathrm{Cov}(m)=\Sigma/2$, its second moment is $\Delta_i^2+2\delta_i^T\Sigma\delta_i$. In a unit ball the minimum enclosed volume of $n-1$ independent points has the $\mathrm{Beta}(1,n-1)$ law. Its $2\eta$ moment gives the expected squared nearest radius. Use its reciprocal $G$ only for the extrapolated fraction of the ball:
+
+$$
+G=\frac{\Gamma(n+2\eta)}{\Gamma(n)\Gamma(1+2\eta)},\quad q=\frac b{n-1},\quad
+L^2=\sum_i p_i\left[q\rho_i^4+(1-q)G(\Delta_i^2+2\delta_i^T\Sigma\delta_i)\right].
+$$
+
+This interpolation is a geometric bandwidth model. $L$ has units of squared distance. Set $s_i=\min(L,\mathrm{median}_j(r_{ij}^2-\rho_i^2))$ and use the closed neighborhood
+
+$$
+H_{ii}=1,\qquad H_{ij}=\exp[-(\Vert x_i-x_j\Vert^2-\rho_i^2)/(2s_i)]
+$$
+
+on the selected neighbors and zero elsewhere. At zero scale only minima survive. The symmetric contact measure on the union of the two directed lists is
+
+$$
+W_{ij}=\tfrac12(c_i+c_j)\langle H_i,H_j\rangle ,\qquad W_{ii}=0.
+$$
+
+The arithmetic mean symmetrizes the two source masses; the dot product counts shared destinations with heat weights. Disconnected components have no contact to test. A zero in finite precision can therefore matter.
+
+Let $V_i=\mathbb E[\Vert x_i-x_j\Vert^2\mid i]$ under a step of this walk. Divide $V_i$ by its mean over the positive sites, assigning unit length squared when there is no length information. Call this normalized value $v_i$. With $l_{ij}^2=(v_i+v_j)/2$, the energy conductance is $E_{ij}=W_{ij}/l_{ij}^2$ and the perimeter weight is $T_{ij}=W_{ij}/l_{ij}$. They discretize squared and absolute gradients, respectively.
+
+The time correction accounts for seeing long jumps more often when time advances by squared displacement. Put $Y=\Vert x_i-x_j\Vert^2$ and average over directed contacts in proportion to $W$. Then
+
+$$
+J=\frac{\mathbb E[Y^2/V_i]}{\mathbb E Y}
+=1+\frac{\mathbb E[\mathrm{Var}(Y\mid i)/V_i]}{\mathbb E Y}.
+$$
+
+A zero-length site contributes no time; the clock is one when all lengths vanish. The identity follows by conditioning on the source. Using this length bias as a diffusion clock is a model choice.
+
+## Which boundaries are considered
+
+[The search](src/fissure/_propose.py) starts with one-step Markov stability, also called modularity. Write $D_i=\sum_j W_{ij}$, $V_A=\sum_{i\in A}D_i$ and $V=\sum_i D_i$. A move of site $i$ into block $A$ after removing it from its old block scores $V W(i,A)-D_i V_A$. A new singleton scores zero. Compare scores by differences and accept only positive gains. The move order starts at low degree. Refine inside each parent, contract the pieces and polish again on expansion. A split into $A,B$ has positive gain when $V_A V_B>V W(A,B)$. A sweep of a relaxed eigenvector proposes such cuts. Repeat until neither pass changes the partition.
+
+Modularity alone can miss small communities. For a parent with volume $U$, let $r$ be the probability that the walk stays in it. For a proposed child, let $X$ be its indicator and $p=\mathbb E X$ under the parent's stationary mass. Let $Y$ indicate that the step stayed. Then
+
+$$
+A=\mathrm{Var}(\mathbb E[X\mid Y])
+=\frac{\mathrm{Cov}(X,Y)^2}{r(1-r)}.
+$$
+
+For constant $Y$, $A=0$. Write $q=1-p$ and $\delta=\mathrm{Cov}(X,Y)$. The two children start retained steps with probabilities $a=pr+\delta$ and $b=qr-\delta$. By reversibility the directed probability of a crossing in either direction is $c=W(A_1,A_2)/U$.
+
+Count variation predicted by the return once. Reward the remaining variance by the retained fraction of the binary entropy $H(p)$. Charge a crossing one visit plus the surprise of the parent address, $L=1+\log(V/U)$. The **proposal objective** is
+
+$$
+A+(pq-A)\,rH(p)-Lc.
+$$
+
+The exact same objective runs both below and above the packed-site capacity $C$; no compression-weighted term couples the proposal search to site averaging. Every proposed split competes under the same rule.
+
+<details>
+<summary>Where the spectral order comes from</summary>
+
+Let $u_i$ be the probability of staying in the parent from site $i$, $h_i=\sqrt{D_i/U}$ and $z_i=h_i(X_i-p)/\sqrt{pq}$. Then $z$ has unit length and is perpendicular to $h$. Dividing the objective by $pq$, the crossing term becomes the quadratic form of the induced Laplacian normalized by the original degrees, multiplied by $-L$.
+
+For the ordering only, replace the entropy by its upper bound $\log 2$. The explained variance contributes a rank-one term. After dividing by $L$, its vector is
+
+$$
+v_i=h_i(u_i-r)\sqrt{\frac{1-r\log 2}{L r(1-r)}}.
+$$
+
+Take $v=0$ for constant return. Subtract $vv^T$ from the normalized Laplacian and give the constant direction eigenvalue two. The lowest eigenvector divided by $\sqrt{D_i}$ gives the order.
+
+</details>
+
+Evaluate every threshold in that order using the **unrelaxed** objective, including the observed crossings and the actual child sizes. Recurse on the best positive split, separating disconnected pieces first. This is a deterministic local search, not a global optimum. A population that is inseparable in the proposals cannot later be recovered by merging them.
+
+Only the discrete modularity search rounds contacts upwards in units of $V/2^{52}$. Each weight stays positive and summed volumes remain exactly representable as integers. The gain comparison cannot accept both directions of a floating-point tie. All other operations, including the next comparison, use the original contacts.
+
+## A diffusion comparison at one boundary
+
+Contract the proposals to a graph by summing contacts, including internal ones. Rank adjacent pairs by $W(A,B)^2/(V_A+V_B)$, the squared current per incident volume. Traverse the maximum spanning forest in that order. Merge the first pair that satisfies the decision above and update the graph. Stop when a complete traversal accepts no merge. Retain an old comparison only if neither endpoint changed. This forest limits redundant comparisons around cycles. It does **not** test every possible cut or every non-tree contact.
+
+For the current pair, restrict the graph to its union and **recompute** the local degrees $D$ and side volumes $V_A,V_B$. Set
+
+$$
+M=(1/V_A+1/V_B)^{-1},\quad g_i=D_i\begin{cases}1/V_A&i\in A,\\-1/V_B&i\in B.\end{cases}
+$$
+
+The vector $g$ injects one unit on one side and removes one on the other. With $L_E=\mathrm{diag}(E\mathbf1)-E$, solve $L_Eu=g$ up to a constant. The effective resistance is $R=g^Tu$. For $f=\sqrt M\,D^{-1}g$, where $D$ now denotes the diagonal matrix, $f$ is centered and has unit norm in the $D$ inner product. The total memory of the side indicator is
+
+$$
+\tau=\int_0^\infty\langle f,\exp(-tD^{-1}L_E)f\rangle_D\,dt=MR.
+$$
+
+To see this, expand in the orthonormal eigenvectors of $D^{-1/2}L_E D^{-1/2}$. The zero mode vanishes. Each remaining mode integrates to its inverse eigenvalue. In a smooth reference medium, model the loss of memory across perimeter $P$ by an upper envelope $(P/M)\sqrt t$, the displacement scale of diffusion. Nonnegative memory and integration give
+
+$$
+\tau\ge\int_0^{(M/P)^2}(1-(P/M)\sqrt t)\,dt=\frac{M^2}{3P^2}.
+$$
+
+This explains the three in the comparison. The square-root bound is a **reference assumption**, not a theorem for arbitrary finite graphs. FISSURE estimates the effective perimeter from the voltage field, rescales time by $J$ and uses the relative profile support $B$ described below. Without these adjustments the comparison is simply $3 R P^2\ge M$.
+
+### Stable resistance and perimeter
+
+Let $c$ indicate the left side, $a=L_E c$, and $C=c^T L_E c$. The cross-cut conductance $C$ may be smaller than the machine precision of a node's total degree. Sum it directly across the cut. Eliminating the jump along $c$ from the linear system gives
+
+$$
+(L_E-aa^T/C)z=g-a/C,\qquad CR=1+C(g-a/C)^Tz.
+$$
+
+Indeed, $u=z+c(1-a^Tz)/C$ has the required current. Solve in degree-scaled coordinates, projecting out both side constants, using conjugate gradients until the residual norm falls below $\sqrt\epsilon$ times its initial value. The code stores $Cu$ and $CR-1$. The latter is the extra energy beyond an ideal step, never a subtraction of nearly equal resistances.
+
+Order the sites by voltage. For each distinct level, put $F=-\sum_{i\text{ below}} g_i$. Let $M_h$ be the reduced mass of its two sides and $A_h$ the sum of perimeter weights across the level. Its squared correlation with the original side indicator is $\rho_h^2=F^2M/M_h$. The coarea identity gives $\int F\,du=R$: integrate the signed current across all levels. Thus $\bar F=\int F^2\,du/R$ is the mean crossing fraction when the measure is dissipated power. Both voltage and resistance may be multiplied by $C$ in this ratio.
+
+FISSURE discounts a small contour twice: once by the fraction of the imposed current that it carries and once by its alignment with the proposed side. Set
+
+$$
+P=\frac{1}{\bar F}\min_h\frac{A_h}{(F\rho_h)^2}.
+$$
+
+Include the original cut with both factors equal to one. Ignore zero-width steps; zero alignment has infinite cost. A segment tree adds each edge's weight to all the levels it crosses, without differences of large prefix sums. The alignment and the transported-charge correction specify **which** perimeter represents this pair. They are not consequences of the eigenvector identity.
+
+## How much support is there for a common population?
+
+A graph alone does not tell us whether two centers are far apart relative to the local scatter, or whether they lie along a continuous direction of change. [The profile calculation](src/fissure/_stats.py) estimates both from the observations. It uses the same model for every contact. The final formula for $B$ appears at the end of this section.
+
+### What stays fixed
+
+Let $K$ be the original number of proposals. For each proposal, compute its count $n_i$, mean $\mu_i$ and unnormalized scatter $S_i$ from the original rows. For a union of two blocks of counts $a,b$, add their scatters and the matrix $ab(\mu_A-\mu_B)(\mu_A-\mu_B)^T/(a+b)$. This is the usual identity for pooling centered sums of squares. Keep the following background fixed as the blocks merge.
+
+Write $Q$ for the contact graph on the proposals, $D=\mathrm{diag}(Q\mathbf1)$ and $\pi=D\mathbf1/\sum_{ij}Q_{ij}$. Draw a directed contact in proportion to $Q$ and independently draw an observation at each endpoint. Half the expected squared distance is
+
+$$
+s_0=\sum_i\pi_i\frac{\mathrm{tr}S_i}{n_i}
++\frac{\sum_{ij}Q_{ij}\Vert \mu_i-\mu_j\Vert^2}{2\sum_{ij}Q_{ij}}.
+$$
+
+Thus a distant group does not inflate the prior radius simply by translating away from all its neighbors. Add one prior residual to the within-block scatter and define its shape and participation rank:
+
+$$
+W_0=\sum_i S_i+s_0 I/d,\qquad S=W_0/\mathrm{tr}W_0,\qquad r=1/\mathrm{tr}(S^2).
+$$
+
+For a Gaussian vector with shape $S$, the squared length has mean one and variance $2/r$. The effective rank matches those two moments. Let $\lambda$ be the spectrum of the full centered scatter with $s_0/d$ added to each eigenvalue, normalized to sum to one. Let $Y$ have rows $\sqrt{n_i}\mu_i^T$ with the weighted intercept removed. Its row space has at most $K-1$ dimensions.
+
+### How much of the radial variation is unresolved?
+
+Whiten the within-block residuals by the covariance model
+
+$$
+W_0/N + Y^T Y/(K-1).
+$$
+
+The two denominators express a within-row scale and a scale per center contrast. In the coordinates of the Cholesky factor of $W_0$, let $s_j$ be the singular values of the whitened center table, padded by zeros. Divide the rotated residual coordinates by $\sqrt{1/N+s_j^2/(K-1)}$. This avoids subtracting two large covariance estimates. Define the residual dimension $\nu=\sum_j(1+s_j^2)^{-1}$ from the relative within and total **scatters**.
+
+Consider a proposal with $m$ rows in these whitened coordinates. Put $h=m-1$, let $q_i$ be the squared residual lengths and $T$ the scatter normalized by its trace. Under the reference of centered, independent Gaussian rows with a fixed scatter, the remaining row orientation is uniform in the mean-zero space of dimension $h$. The observed concentration $Z$ and its conditional expectation are
+
+$$
+Z=\frac{m\sum_i q_i^2}{(\sum_i q_i)^2},\qquad
+\bar Z=\frac{h}{h+2}\left[1+2\mathrm{tr}(T^2)\right].
+$$
+
+Here is the conditional variance used in the fit. Put the nonzero eigenvalues of $T$ on the diagonal of an $h$ by $h$ matrix, complete with zeros, and subtract $I/h$ to obtain $A$. Write $t=\mathrm{tr}(A^2)$ and $u=\mathrm{tr}(A^4)$. Then for $h>2$,
+
+$$
+\mathrm{Var}(Z)=
+\frac{8(h-2)\{(h^2+6h+12)t^2+2h(h+2)u\}}
+{(h+2)^2(h+4)(h+6)}.
+$$
+
+For $h=1,2$ the sum is invariant to row rotation. An exactly zero scatter contributes no log excess or variance.
+
+<details>
+<summary>Derivation from two rows of a regular simplex</summary>
+
+The projections of the $m$ coordinate vectors onto the mean-zero subspace have length $\sqrt{h/m}$. Their unit directions $v_i$ have mutual inner product $-1/h$ and $\sum_i v_i v_i^T=(m/h)I$. With $a_i=v_i^T A v_i$ the trace term cancels, giving $Z=1+(h^2/m)\sum_i a_i^2$.
+
+For $v$ uniform on the unit sphere, put $a=v^TAv$. Writing a standard Gaussian as its independent length and direction gives the even moments by pairing the Gaussian factors and dividing by $h(h+2)\cdots$:
+
+$$
+U=\mathbb E a^2=\frac{2t}{h(h+2)},\quad
+F=\mathbb E a^4=\frac{12(t^2+4u)}{h(h+2)(h+4)(h+6)},\quad
+G=\mathbb E[a^2 v^T A^2 v]=\frac{2(t^2+4u)}{h(h+2)(h+4)}.
+$$
+
+For a second row take $v'=-v/h+\sqrt{1-h^{-2}}\,w$, with $w$ uniform in the orthogonal complement. Applying the same second and fourth moments there, and writing $p=h^{-2}$, gives
+
+$$
+\mathbb E[a^2(v'^T A v')^2]
+=p^2F+\frac{p(1-p)(4G-6F)}{h-1}
++\frac{(1-p)^2(2tU-4G+3F)}{(h-1)(h+1)}.
+$$
+
+Call the right side $H$. Expanding the variance of the sum yields $h^4[F+hH-mU^2]/m$, which simplifies to the expression above. This conditional calculation assumes fixed groups and a fixed transformation. Searching the same data for groups does not preserve that sampling law.
+
+</details>
+
+Let $z_i=\log(Z_i/\bar Z_i)$ and approximate the log variance by $v_i=\mathrm{Var}(Z_i)/\bar Z_i^2$. Neighboring populations at different scales also broaden radii. Denote each whitened residual sum by $b_i$ and set $a_i=(b_i+\sum_j b_j/N)/n_i$. If every radius vanishes, take equal scales. For the stationary two-step walk $P_Q^2=(D^{-1}Q)^2$ define
+
+$$
+L_{ij}=\frac{(a_i-a_j)^2}{a_i a_j},\quad
+s_i=\log\left[1+\sum_j(P_Q^2)_{ij} L_{ij}\{1-(1+L_{ij}/4)^{-\nu}\}\right].
+$$
+
+By reversibility a two-step pair has the law of independent destinations from a common middle vertex at stationarity. The squared affinity between two Gaussian scale assignments in opposite orders is $(4a_i a_j/(a_i+a_j)^2)^\nu$. The term in braces is its complement. We use the corresponding fraction of the relative scale difference as the explained contribution. This subtraction models the scale field; it is not an exact decomposition of the fourth moment.
+
+Estimate the common nonnegative excess as $e=\max(0,\sum_i\pi_i(z_i-s_i))$ with standard error $\sigma=(\sum_i\pi_i^2v_i)^{1/2}$. This approximation omits dependencies introduced by choosing the partition. Give zero and a positive exponential effect equal prior odds. The rate $a_0=1+d/2$ is the shape of a length-biased Gaussian squared radius in units of twice its variance per coordinate. This sets the dimensionless prior scale; it is a modeling convention. Integrating a normal observation likelihood against that exponential gives
+
+$$
+z=e/\sigma-a_0\sigma,\qquad
+H=a_0\sigma\sqrt{2\pi}\,e^{z^2/2}\Phi(z).
+$$
+
+Multiply $e$ by the posterior support $H/(1+H)$, not by a significance indicator. Take the unshrunk value in the zero-error limit. With the resulting $\hat e$, set $q=a_0(\exp(\hat e)-1)$ and $\theta=q/(1+q)$, a fraction of radial variation. The positive-part estimate is a constraint on the common excess, not a rejection of any rows.
+
+### How much information survives one step?
+
+Put $P=D^{-1/2}QD^{-1/2}-\sqrt\pi\sqrt\pi^T$, subtracting the stationary mode. The fraction of a centered block indicator's squared norm retained after one step is $R_i=(P^2)_{ii}/(1-\pi_i)$. This follows by normalizing that indicator, multiplying by the symmetric walk and taking its squared norm. Mathematically $0\le R_i\le1$; use $\epsilon$ for a retention below numerical resolution. Weight each block's radial reliability by its own one-step variance retention, $w_i=R_i\exp(-z_i)$, so weakly retained heavy-tailed axis cones cannot accumulate phantom contrast counts, and set
+
+$$
+V=\frac{\nu}{2}\sum_i\pi_i\log\left[1+\theta(1-R_i)/R_i\right],\qquad
+G=\sum_{ij} w_i P_{ij}^2 w_j,\qquad U=(\exp V-1)\exp(-G).
+$$
+
+A variance ratio multiplies volume by its $\nu/2$ power. The ratio here charges only the unresolved part of the lost contrast. With $w=1$, $G$ is the chi-square divergence of the joint walk endpoints from independent draws. The model interprets the weighted version as the mean number of informative contrasts in a Poisson approximation. Its zero-count probability discounts only the **extra** volume. The resulting $U$ is zero in the absence of excess scatter. No simulation enters the fit.
+
+### A displacement cannot predict itself
+
+For a pair of blocks with counts $a,b$ (not their graph volumes), define
+
+$$
+m=\frac{ab}{a+b},\qquad \Delta=\mu_A-\mu_B,\qquad y=\sqrt m\,\Delta .
+$$
+
+Let $c$ have entries $\sqrt{mn_i}/a$ on the original proposals now in $A$, $-\sqrt{mn_i}/b$ in $B$ and zero elsewhere. Then $\Vert c\Vert =1$, $c$ is orthogonal to the weighted intercept, and $Y^Tc=y$. Remove this direction before estimating the variation that can explain its displacement. With
+
+$$
+W=S_A+S_B+2s_0 I/d,\quad
+v=\frac{\mathrm{tr}W}{(a+b)r},\quad
+\alpha=\frac{(\mathrm{tr}W)^2}{d\mathrm{tr}(W^2)},
+$$
+
+set
+
+$$
+C=(1-\alpha)Y^T(I-cc^T)Y/(K-1),\qquad
+L=(vI+C)^{-1},\qquad A=vL.
+$$
+
+The fraction of squared scatter along the identity matrix is exactly $\alpha$. We allow only the remaining fraction to be explained by the motion of other centers. In particular, if there is one center contrast, $C=0$ regardless of separation. This is an algebraic projection, **not** a claim that observations are held out of training.
+
+<details>
+<summary>Why the implementation needs just one small singular decomposition</summary>
+
+Reflect the weighted intercept onto the first row and omit it. Compute the thin singular decomposition of $Y/\sqrt{K-1}$ on the remaining rows. Denote the left and right vectors by $U,V$ and the squared singular values by $p_j$. Let $b=U^Tc$, $k_j=v/(v+(1-\alpha)p_j)$ and $l_j=1-k_j$. The inverse of the downdated matrix follows from the rank-one inverse formula. In the span of $V$,
+
+$$
+D_{\ast} = \Vert (I-UU^T)c\Vert^2+\sum_j b_j^2 k_j,
+\quad t_j=b_j\sqrt{k_j l_j/D_{\ast}},\qquad
+V^T A V=\mathrm{diag}(k)+tt^T.
+$$
+
+$A$ is the identity on the remaining directions. The positive expansion for $D_{\ast}=1-\sum_j b_j^2l_j$ avoids a near cancellation. The orthogonal remainder is exactly zero when the full contrast space is spanned. Also
+
+$$
+y^TLy=\frac{K-1}{D_{\ast}}\sum_j\frac{b_j^2p_j}{v+(1-\alpha)p_j}.
+$$
+
+These identities give the traces, score and covariance memory without inverting a new full covariance for each pair.
+
+</details>
+
+Under an isotropic displacement with covariance $vI$, $\mathbb E[y^TLy]=\mathrm{tr}A$. In the Gaussian model with covariance $vI+C$, the information for a fractional change in $v$ is $I_v=\mathrm{tr}(A^2)/2$. Use a nonnegative excess $x=\max(0,y^TLy/\mathrm{tr}A-1)$. Compare one variance contrast of size $1+x$ with $a+b$ residual units at scale one. A common fit uses $1+x/(a+b+1)$; separate scales use one and $1+x$. The difference in the profiled Gaussian log likelihoods, weighted by the spherical share, is
+
+$$
+E=\alpha I_v\left[(a+b+1)\log\left(1+\frac{x}{a+b+1}\right)-\log(1+x)\right].
+$$
+
+The degrees of freedom here are an information approximation. To distinguish a particular assignment with those counts, subtract $H=\log\binom{a+b}{a}$, the code length under a uniform assignment. We use this penalty even though the search visits a smaller, dependent set of assignments.
+
+### How much of a scale change is visible?
+
+Form a centered field $f_i=\sqrt{n_i}(\log u_i-\overline{\log u})$, where $u_i=(\mathrm{tr} S_i+s_0)/n_i$ and the average uses counts. A single Gaussian outer product has expected squared Frobenius error $(\mathrm{tr}S)^2+\mathrm{tr}(S^2)$ relative to the true covariance. Dividing by $\mathrm{tr}(S^2)$ gives $1+r$. A scalar log-scale estimate has approximate variance $2/r$ per residual. Model one covariance contrast and the remaining $K-2$ scalar contrasts with that total error.
+
+For a symmetric change $H$, the fraction of information visible through $A$ is $\mathrm{tr}(AHAH)/\mathrm{tr}(H^2)$. In the eigenbasis of $A$, averaging this over diagonal directions and symmetric off-diagonal pairs gives $[(\mathrm{tr}A)^2+\mathrm{tr}(A^2)]/[d(d+1)]$. Consequently the model's missing fraction is
+
+$$
+m_0=1-
+\frac{(c^Tf)^2}{\Vert f\Vert^2+1+r+2(K-2)/r}
+\frac{(\mathrm{tr}A)^2+\mathrm{tr}(A^2)}{d(d+1)}.
+$$
+
+Update both the extra uncertainty and the unexplained rate with this same fraction:
+
+$$
+U_{\ast}=m_0 U,\qquad \xi=\frac{\log(1+\exp(E-H))}{m(1+U_{\ast})}.
+$$
+
+The logarithm adds the unit reference to the alternative before taking the log. The division by $m$ is per unit of contrast mass. Both forces vary continuously with the profile evidence for a fixed candidate pair.
+
+### Comparing scales when one block has few observations
+
+Let $u_A=(\mathrm{tr}S_A+s_0)/a$ and similarly $u_B$. One prior residual restores the degree of freedom spent estimating each mean. For spherical Gaussians of effective rank $r$ and variances $u,v$, the negative log affinity at equal means is $(r/2)\log\cosh(\tfrac12\log(u/v))$. Estimate a **single** scale cost, allowing uncertainty in both measured scales:
+
+$$
+D_s=\frac r2\min_{u,v>0}\left[\log\cosh\left(\frac12\log\frac uv\right)
++a\,g(u_A/u)+b\,g(u_B/v)\right],\qquad g(t)=t-1-\log t.
+$$
+
+The last terms are likelihood losses for Gaussian residuals. In log scales this objective is strictly convex. Put $z=(u-v)/(u+v)$. The two derivatives at the minimum require $u_A/u=1+z/(2a)$ and $u_B/v=1-z/(2b)$. Define $p=u_A/[2b(u_A+u_B)]$, $q=u_B/[2a(u_A+u_B)]$ and $s=(u_A-u_B)/(u_A+u_B)$. Substitution gives $(p-q)z^2-(1+p+q)z+s=0$. Its admissible root is
+
+$$
+z=\frac{2s}{1+p+q+\sqrt{(1+p+q)^2-4(p-q)s}}.
+$$
+
+This also works when $p=q$. Equal scales cost zero. Repeating both samples makes the estimate approach the known-scale affinity. No count determines when to switch formulas.
+
+### Continuous motion and the final profile
+
+The part of a displacement predicted by other directions has operator $H=I-A$. Evaluate the energy-memory persistence using the current merged pair's own normalized scatter $S_{\mathrm{pair}}=W/\mathrm{tr}W$ and participation rank $r_{\mathrm{pair}}=(\mathrm{tr}W)^2/\mathrm{tr}(W^2)$ (rather than the stale pre-merge initial proposal scatter). For two standard normal vectors with cross-covariance $H$, the covariance of their quadratic energies with shapes $S_{\mathrm{pair}},T$ is $2\mathrm{tr}(S_{\mathrm{pair}}HTH)$. Each energy for a rotation of $S_{\mathrm{pair}}$ has variance $2/r_{\mathrm{pair}}$. Uniformly rotating the second shape gives mean $I/d$. This supplies an orientation-free reference for how long the local direction stays informative.
+
+Let $h$ be an isotropic Gaussian perturbation with per-coordinate variance $s_0/[r\mathrm{tr}(A^2)]$, so $\mathbb E\Vert Ah\Vert^2=s_0/r$. The linear score $h^TLy$ has variance $\phi=s_0\Vert Ly\Vert^2/[r\mathrm{tr}(A^2)]$. Its characteristic function gives $\exp(-\phi/2)$ for a crossing. A return has two crossings. Projecting energy memory onto a scalar first-order Markov process gives
+
+$$
+\rho(T)=e^{-\phi}r_{\mathrm{pair}}\mathrm{tr}(S_{\mathrm{pair}}HTH),\qquad
+L(T)=\frac{1+\rho(T)}{1-\rho(T)},\qquad F=\frac{L(S_{\mathrm{pair}})}{L(I/d)}.
+$$
+
+The middle expression sums the two-sided geometric autocorrelation. This is a model for persistence, not an assertion that the full graph has only one decay time. Near unit memory, the implementation computes the lost fraction with complementary traces and nonnegative residuals.
+
+There are two possible origins of a displacement under a common population. Their relative affinities use the **same** $D_s$ and $\xi$.
+
+* **Measured centers.** Write $u=u_A+u_B$, $t=(\Vert \mu_A\Vert^2+\Vert \mu_B\Vert^2)/u$ and $I_t=(r/2)[t/(1+t)]^2$. For unrelated Gaussian centers with difference covariance $tu\mathrm{diag}(\lambda)$, integrating their squared location affinity gives $\prod_j(1+r t\lambda_j)^{-1/2}$. Divide by its square root. Weight by the fraction $I_t/(1+I_t)$ of information relative to one prior unit:
+
+$$
+B_1=\frac{I_t}{1+I_t}\prod_j (1+r t\lambda_j)^{1/4}
+\exp\left(-\frac{r\Vert \Delta\Vert^2}{4u}-D_s-\xi\right).
+$$
+
+* **Motion along a continuous surface.** Here the displacement along the surface need not be small. Write $e_R=CR-1$ for the excess resistance from the **cut conductance** $C$ above. Only $1/(1+e_R)$ of the energy is aligned with the imposed step. Give an unresolved scale neutral affinity with odds $m_0e_R$ and the measured scale affinity $\exp(-D_s)$ otherwise. Averaging survival at the aligned rate over unit exponential time gives
+
+$$
+B_2= F\,\frac{m_0 e_R+\exp(-D_s)}{1+m_0 e_R}
+\frac{1}{1+\xi/(1+e_R)}.
+$$
+
+Maximizing the linear combination $p B_1+(1-p)B_2$ over $0\le p\le1$ gives a single profile, evaluated for **every** contact:
+
+$$
+B=U_{\ast}+\max(B_1,B_2).
+$$
+
+This is a composite affinity, not a posterior probability. The additive excess, the information weights, the prior units, the exponential time and the choice to maximize rather than average are model assumptions. Both profiles are computed before the one merge decision; neither supplies a second pass over rejected boundaries.
+
+## Hierarchy and prediction
+
+[The estimator](src/fissure/_core.py) orders the fitted leaves lexicographically by their count-weighted site centers. It then combines the pair with the largest $W(A,B)/\sqrt{V_A V_B}$ and updates the contacts and volumes. Once no contacts remain, order disconnected components by the increase in within-group scatter, $ab\Vert \mu_A-\mu_B\Vert^2/(a+b)$. The nearest-neighbor chain implements weighted Ward linkage. The four linkage columns are the two child IDs, **merge order** and number of leaves in the union, not observation count. There is no distance scale or significance attached to the heights.
+
+`cut(k)` applies the first $\max(0,K_{\rm fit}-k)$ joins. A cut above the fitted number of leaves returns the leaves. The cut and prediction never affect the training labels. The legacy statistic `n_certified_splits` counts the fitted leaves minus one; it does not count hypothesis tests. `n_merges_tested` counts actual evaluations on the forest, including comparisons that did not merge.
+
+For prediction, use the reference coordinates and the same neighbor count, but a new interpolation rule. The stored shell energy $s_i$ is the median squared-distance excess without the graph's global limit. The floor $\epsilon(\rho_i^2+\epsilon)$ in the normalized coordinates gives a representable scale at ties. For query $q$ let $d_i$ be the distance to neighbor $i$, $\rho_q$ the minimum, and $s_q$ its corresponding shell energy. The unnormalized vote is
+
+$$
+c_i\left(\frac{\rho_q}{d_i}\right)^2
+\exp\left[-\frac12\left(\frac{d_i^2-\rho_q^2}{s_q}+\frac{(d_i^2-\rho_i^2)_+}{s_i}\right)\right].
+$$
+
+At zero distance the ratio is one on exact matches and zero elsewhere. Sum by fitted label and normalize. The novelty score is $\sqrt{\sum_i d_i^2/\sum_i(\rho_i^2+s_i)}$. With just one reference point the vote is one and novelty is its normalized distance. A confidence is the maximum leaf vote, not a calibrated probability. `predict(..., n_clusters=k)` maps the winning leaf through the same linkage as `cut(k)`; it does not maximize a second time over summed coarse votes. A training row need not be its own nearest site after compression.
+
+[The AnnData interface](src/fissure/tl.py) saves the fitted reference itself. A reader for older files reconstructs the previous ordering when the coordinates were not stored. That compatibility reader has no role in a new fit.
+
+## Cost and numerical scope
+
+* All fitting rows are used. Large inputs are read in tiles, with a packed sort key and then an integer order, an owner index and a label per observation. A dense floating-point input still costs $ND$ numbers. Sparse input uses CSR and densifies working tiles; conversion can also allocate memory. Streaming here means bounded work tables and repeated access to the input, not one pass over a non-seekable file.
+* With $n$ sites the full neighbor search costs $O(n^2D)$. Above capacity, assigning $U$ distinct points to sites costs up to $O(UnD)$. Shared destinations take $O(nk^2)$ time and the graph takes $O(nk)$ space. An interval or line can have much wider neighborhoods than a high-dimensional cloud.
+* For tall matrices, QR takes order $ND^2$ work in the usual regime where a tile has at least $D$ rows. Factoring the stacked triangular factor at each tile adds $O(D^3)$ per tile. For a short, wide matrix a rectangular SVD costs $O(N^2 D)$. Effective-rank reduction of wide inputs does not make a dense, very wide expression matrix inexpensive. The model keeps within-group scatters of order $Kd^2$, not a full $N^2$ matrix of distances.
+* Spectral sweeps, coordinate moves and linear solves are data dependent. In particular, nearly degenerate modes may be slow; failure to converge is not a reason to report a different partition. Each successful contraction removes a block. Each connected pair solve uses sparse matrix products and a segment tree for contour areas. For $k_c$ disconnected components, Ward's final ordering can take $O(k_c^2D)$ time, with linear extra storage in $k_c$ apart from the component coordinates.
+* Changing a row's position in the input does not change the intended measure. Translating the whole input and multiplying by a common positive scale cancel in the normalization. Multiplying the entire contact measure by a constant multiplies $M$ and $P$ by that constant and divides $R$ by it. Neither statement implies invariance to rescaling individual features. Lexicographic ties, finite precision and projected site selection can matter, including under rotations. Exact agreement on a set of devices or row permutations is an empirical result on that set.
+
+The implementation uses finite tiling budgets for rows (32 MiB), tall QR (2 MiB) and accelerator scores (128 MiB). It chooses independent CPU tasks and tile widths for locality. A prefetch of about $p\sqrt p$ neighbors is an allocation estimate: if the fitted width is larger the search is repeated. No such tiling parameter selects or suppresses a population. In contrast, **the packed capacity can change a partition**, as can the empirical bandwidth, search objective, quadrature rule and profile assumptions. They are part of the method. Zero tuning knobs does not mean a unique estimator follows from first principles.
+
+## What a benchmark cannot prove
+
+**A column permutation need not remove a population.** Let the first coordinate have distribution $(1-f)\mathcal N(0,1)+f\mathcal N(\delta,1)$, independent of all other coordinates, which are independent standard normals. This is both a two-component mixture with a shift on one axis and a product of one-dimensional marginals. Even after conditioning on the number of shifted rows and assigning their positions uniformly, independent row permutations of the columns preserve the joint law. An algorithm that reports two groups with probability $p$ on these data does so with the same probability after this shuffle. Thus one cannot require universal one-group behavior after a column shuffle **and** detection of all separated mixtures. A marginal that retains multiple modes after shuffling principal components is not the same negative control as a gene shuffle before estimating components. This argument does not establish the cause of any particular empirical split.
+
+**A single annotation need not describe one statistical population.** Giving two distinct clouds the same annotation does not change their coordinates. An unsupervised fit cannot distinguish that annotation from two labels on the identical matrix. Failure on a single-label check must still be reported. Testing whether variation recurs on held-out features can distinguish some reproducible structure from random splits, but cannot prove that it is biological or that a proposed subtype is correct.
+
+**Perfect power and zero false positives at all signal strengths are incompatible.** If $m$ observations from a unit Gaussian move by a vector of length $s$, the divergence from the null with their membership known is $ms^2/2$. Averaging over unknown membership cannot increase it, by convexity. Pinsker's inequality bounds the difference in the probability of any reported event by $s\sqrt m/2$, a bound that tends to zero with $s$. More strongly, for any fixed finite sample and nonsingular Gaussian noise the shifted and unshifted laws are mutually absolutely continuous. An event with zero probability under one also has zero probability under the other. These facts concern universal guarantees, not the attainable score on a finite test suite.
+
+**A hard partition is not a smooth curve.** For fixed labels and finite $N$, there are only finitely many partitions and hence finitely many attainable F1 scores. A continuous function of a real-valued separation with this range must be constant on a connected interval. A nontrivial method must make discrete transitions. Neither this fact nor the preceding bound explains away a decrease as the signal grows. Measure reversals on matched draws, show raw scores as well as threshold crossings, and separate the effects of changing prevalence and separation.
+
+**Separation can help on average without helping every draw.** Fix the planted rows and their reference labels. Write $T(X)$ for an unsupervised method’s recovery score, or the indicator of recovery. Let $X$ have a nonsingular Gaussian noise law. For a fixed matrix $V$ that shifts just the planted rows, suppose neither direction of the shift can ever hurt:
+
+$$
+T(X+V)\ge T(X),\qquad T(X-V)\ge T(X)\quad\text{almost surely}.
+$$
+
+The law of $X+V$ has the same null sets as the law of $X$. Applying the second comparison at $X+V$ therefore gives $T(X)\ge T(X+V)$. The scores must be equal almost surely. This argument works for any increment between two nonzero separations as well. Thus a method that improves the mean cannot guarantee no decreases on every coupled draw in both directions.
+
+**Increasing prevalence can also reverse a detection.** Suppose there is positive probability of recovering exactly two groups, one a particular planted set of $m$ rows, under a nonsingular Gaussian shift. By absolute continuity, that same partition has positive probability under zero shift and equal widths. Now the input stays fixed when we change only the reference labels.
+
+Enlarge the planted set to include $2m$ rows, with $2m\le N/2$. Its best F1 against the old two groups becomes
+
+$$
+\max\{2/3,\,2m/(N+m)\}=2/3.
+$$
+
+Its assigned F1 is no larger. Even reaching 0.75 can therefore reverse for nested sets. This event might be extremely unlikely. Neither proof predicts how often scores will fall in a finite experiment.
+
+## Background and checks
+
+* [Delvenne, Yaliraki & Barahona (2010)](https://doi.org/10.1073/pnas.0903215107) relate Markov stability and modularity. [Waltman & van Eck (2013)](https://doi.org/10.1140/epjb/e2013-40829-0) describe smart local moving. These motivate the search, not the profile comparison.
+* [Ward (1963)](https://doi.org/10.1080/01621459.1963.10500845) gives the within-group variance criterion for hierarchical clustering. Here it orders disconnected components after the partition is fixed.
+* [Information tests](tests/test_information.py) enumerate the joint step law at each cut and construct the projected spectral operator directly.
+* [Diffusion tests](tests/test_diffusion.py) compare the sparse voltage and contour equations with explicit grounded solutions, including a bridge whose conductance no longer changes the rounded diagonal. [Contrast tests](tests/test_contrast.py) compare the thin formulas with dense inverses, explicit covariance perturbations and numerical scale fits. [Reference tests](tests/test_reference.py) cover support conservation, nearest-site ties, extreme units, sparse matrices and saved coordinates.
