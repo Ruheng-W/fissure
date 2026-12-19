@@ -620,7 +620,9 @@ def _merge(w, energy, variation, left, right, background, a, b, log_clock):
     # R = (1 + residual) / scale. Work in log units, even when the
     # reciprocal of the boundary's conductance would be enormous.
     log_time = math.log1p(residual) - math.log(scale) + log_clock
-    return log_time + 2.0 * math.log(perimeter) + log_support >= math.log(mass / 3.0)
+    lhs = log_time + 2.0 * math.log(perimeter) + log_support
+    rhs = math.log(mass / 3.0)
+    return lhs >= rhs, 0.0 if lhs == rhs else lhs - rhs
 
 
 def _frontier(links, volume):
@@ -662,10 +664,12 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
         if i != j:
             links[i][j] = value
     if not any(links):
-        return z, 0  # no adjacent pair anywhere in the graph
+        return z, 0, []  # no adjacent pair anywhere in the graph
     parts, background = _background(x, eigenvalues, z, owner, quotient, volume)
     log_clock = math.log(clock)
     generation = list(range(k))
+    node = list(range(k))
+    merges = []
     accepted = set()
     comparisons = 0
     while True:
@@ -674,7 +678,8 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
             if identity in accepted:
                 continue
             comparisons += 1
-            if _merge(w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock):
+            merged, margin = _merge(w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock)
+            if merged:
                 break
             accepted.add(identity)
         else:
@@ -682,6 +687,8 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
 
         # The score depends only on the two blocks, their induced edges and
         # frozen population moments. Other pairs' cached decisions stay valid.
+        merges.append((node[i], node[j], margin))
+        node[i] = k + len(merges) - 1
         generation[i] = k + comparisons
         group[i] = np.concatenate((group[i], group[j]))
         group[j] = None
@@ -698,7 +705,7 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
     result = np.empty_like(z)
     for label, rows in enumerate(r for r in group if r is not None):
         result[rows] = label
-    return result, comparisons
+    return result, comparisons, merges
 
 
 def _edges(quotient):

@@ -388,3 +388,216 @@ def test_skewed_and_heavy_tailed_independent_axes_stay_whole():
         ("gamma_1_10k_d32", rng.gamma(1.0, size=(10000, 32))),
     ]:
         assert Fissure(device="cpu").fit(X.astype(np.float32)).n_clusters_ == 1, f"Split on {name}"
+
+
+def _assert_refines(fine: np.ndarray, coarse: np.ndarray) -> None:
+    """Assert every cluster in ``fine`` lies inside a single cluster in ``coarse``."""
+    k_f = int(fine.max()) + 1
+    first = np.full(k_f, -1, dtype=np.int64)
+    for f_id, c_id in zip(fine.tolist(), coarse.tolist()):
+        if first[f_id] == -1:
+            first[f_id] = c_id
+        else:
+            assert first[f_id] == c_id
+
+
+def test_fine_hierarchy_margin_order_monotonicity_and_ties():
+    """Sub-canonical unwinding picks smallest exposed margin, respects parent order, and breaks ties canonically."""
+    from fissure._core import _collapse, _fine_hierarchy
+
+    # 5 candidate leaves with distinct 1D centers at 0, 1, 2, 3, 4 (given in scrambled raw order).
+    sites = np.array([[0.0], [1.0], [2.0], [3.0], [4.0]], dtype=np.float64)
+    count = np.ones(5, dtype=np.int64)
+    # Canonical centers: raw 3->0, raw 1->1, raw 4->2, raw 0->3, raw 2->4.
+    z_cand = np.array([3, 1, 4, 0, 2], dtype=np.int32)
+    # Root A merges {0,1} (raw 3,1) at margin 0.2, then merges with {2} (raw 4) at margin 4.0 (node 6).
+    # Root B merges {3,4} (raw 0,2) at margin 1.0 (node 7).
+    # Exposed roots are node 6 (margin 4.0) and node 7 (margin 1.0): even though node 5 inside A has
+    # margin 0.2, node 7 MUST split first (K=2->3), then node 6 (K=3->4), then node 5 (K=4->5).
+    merges = [(3, 1, 0.2), (5, 4, 4.0), (0, 2, 1.0)]
+    cand_ref, joins = _fine_hierarchy(z_cand, merges, sites, count)
+    np.testing.assert_array_equal(cand_ref, np.arange(5, dtype=np.int32))
+    assert joins.shape == (3, 2) and joins.dtype == np.int32
+    for t in range(len(joins)):
+        assert 0 <= joins[t, 0] < joins[t, 1] < 5 + t
+
+    # k=3 splits {3,4}, leaving {0,1,2} intact.
+    c3 = _collapse(5, joins[:2])
+    assert c3[0] == c3[1] == c3[2] and c3[3] != c3[4] and len(set(c3)) == 3
+    # k=4 splits {0,1,2} into {0,1} and {2}.
+    c4 = _collapse(5, joins[:1])
+    assert c4[0] == c4[1] and len(set(c4)) == 4
+    # k=5 leaves all 5 singletons.
+    c5 = _collapse(5, joins[:0])
+    assert len(set(c5)) == 5
+
+    # Exact tie (0.0 and +inf) and swapped child order produce identical canonical join table.
+    merges_tie_a = [(3, 1, 0.0), (0, 2, 0.0)]
+    merges_tie_b = [(2, 0, 0.0), (1, 3, 0.0)]
+    _, ja = _fine_hierarchy(z_cand, merges_tie_a, sites, count)
+    _, jb = _fine_hierarchy(z_cand, merges_tie_b, sites, count)
+    np.testing.assert_array_equal(ja, jb)
+    # {0,1} has smaller canonical min_leaf than {3,4}, so {0,1} unwinds first (applied last in joins).
+    ct = _collapse(5, ja[:1])
+    assert ct[0] != ct[1] and ct[3] == ct[4]
+
+    _, j_inf = _fine_hierarchy(z_cand, [(3, 1, float("inf")), (0, 2, 0.5)], sites, count)
+    ci = _collapse(5, j_inf[:1])
+    assert ci[0] == ci[1] and ci[3] != ci[4]
+
+
+def test_finer_than_canonical_cut_nesting_invariance_and_predict(tmp_path):
+    """cut(k) and predict(X, n_clusters=k) slice the full candidate tree cleanly and survive h5ad round-trip."""
+    ad = pytest.importorskip("anndata")
+    rng = np.random.default_rng(17)
+    # Two separated clouds, one broad so coarsening merges >1 proposal leaves while keeping K_canon=2.
+    X = np.vstack([
+        rng.standard_normal((1200, 3)),
+        rng.standard_normal((300, 3)) + np.array([12.0, 0.0, 0.0]),
+    ]).astype(np.float32)
+    m = Fissure(device="cpu").fit(X)
+    kc = m.n_clusters_
+    nc = m.stats_["n_candidates"]
+    assert kc == 2 and nc > kc, f"Expected kc=2 < nc, got kc={kc}, nc={nc}"
+    assert m.linkage_.shape == (kc - 1, 4)
+
+    # Validation errors on invalid k and unfitted instance.
+    with pytest.raises(RuntimeError):
+        Fissure().cut(1)
+    with pytest.raises(RuntimeError):
+        Fissure().predict(X[:5], n_clusters=2)
+    for bad in (0, -3):
+        with pytest.raises(ValueError, match=">= 1"):
+            m.cut(bad)
+        with pytest.raises(ValueError, match=">= 1"):
+            m.predict(X[:5], n_clusters=bad)
+    with pytest.raises(TypeError):
+        m.cut(2.5)
+
+    # Exact counts, contiguous IDs, strict nesting, and immutability across 1 .. nc + 5.
+    canon_snap = m.labels_.copy()
+    prev = None
+    cuts = {}
+    for k in range(1, nc + 6):
+        ck = m.cut(k)
+        assert ck.dtype == np.int32 and ck.shape == (len(X),)
+        expected_k = min(k, nc)
+        uniq = np.unique(ck)
+        np.testing.assert_array_equal(uniq, np.arange(expected_k, dtype=np.int32))
+        if prev is not None:
+            _assert_refines(ck, prev)
+        if k > kc:
+            _assert_refines(ck, canon_snap)
+        prev = ck
+        cuts[k] = ck.copy()
+    np.testing.assert_array_equal(cuts[kc], canon_snap)
+    np.testing.assert_array_equal(cuts[nc], cuts[nc + 5])
+    # Mutating a returned cut never mutates stored state.
+    tmp = m.cut(kc + 1)
+    tmp[:] = -99
+    np.testing.assert_array_equal(m.cut(kc + 1), cuts[kc + 1])
+    np.testing.assert_array_equal(m.labels_, canon_snap)
+
+    # Exact row-permutation invariance for all k in 1 .. nc + 2.
+    perm = rng.permutation(len(X))
+    mp = Fissure(device="cpu").fit(X[perm])
+    assert mp.stats_["n_candidates"] == nc
+    for k in range(1, nc + 3):
+        np.testing.assert_array_equal(mp.cut(k), cuts[k][perm])
+
+    # Exact CPU/CUDA parity for all k when CUDA is available.
+    try:
+        import torch
+        if torch.cuda.is_available():
+            mg = Fissure(device="cuda").fit(X)
+            for k in range(1, nc + 3):
+                np.testing.assert_array_equal(mg.cut(k), cuts[k])
+    except ImportError:
+        pass
+
+    # predict(X, n_clusters=k) matches cut(k) IDs on exact non-megascale reference points; empty query works.
+    probs, _ = m.predict_proba(X[:10])
+    assert probs.shape == (10, kc)
+    for k in (1, kc, kc + 1, nc, nc + 3):
+        np.testing.assert_array_equal(m.predict(X, n_clusters=k), cuts[k])
+        assert m.predict(X[:0], n_clusters=k).shape == (0,)
+
+    # AnnData h5ad round-trip preserves fine-cut prediction; legacy h5ad without fine tree clamps at kc.
+    adata_ref = ad.AnnData(X=X)
+    adata_q = ad.AnnData(X=X[:200])
+    tl.fissure(adata_ref, device="cpu")
+    assert "candidate_labels_ref" in adata_ref.uns["fissure"]
+    assert "candidate_joins" in adata_ref.uns["fissure"]
+    h5_path = tmp_path / "fine_tree.h5ad"
+    adata_ref.write_h5ad(h5_path)
+    loaded = ad.read_h5ad(h5_path)
+    for k in (1, kc, kc + 1, nc, nc + 4):
+        out = tl.predict(adata_q, loaded, n_clusters=k, device="cpu", copy=True)
+        np.testing.assert_array_equal(out.obs["fissure"].astype(int).to_numpy(), cuts[k][:200])
+        assert list(out.obs["fissure"].cat.categories) == [str(i) for i in range(min(k, nc))]
+        conf = out.obs["fissure_confidence"].to_numpy()
+        assert np.all(np.isfinite(conf)) and np.all((conf >= 0.0) & (conf <= 1.0))
+
+    del loaded.uns["fissure"]["candidate_labels_ref"]
+    del loaded.uns["fissure"]["candidate_joins"]
+    legacy_path = tmp_path / "legacy_tree.h5ad"
+    loaded.write_h5ad(legacy_path)
+    legacy = ad.read_h5ad(legacy_path)
+    out_legacy = tl.predict(adata_q, legacy, n_clusters=nc + 2, device="cpu", copy=True)
+    np.testing.assert_array_equal(out_legacy.obs["fissure"].astype(int).to_numpy(), cuts[kc][:200])
+    assert list(out_legacy.obs["fissure"].cat.categories) == [str(i) for i in range(kc)]
+
+    # K_canon == 1 with n_candidates > 1 exposes 2..nc fine cuts cleanly.
+    X_null = rng.standard_normal((1200, 3)).astype(np.float32)
+    mn = Fissure(device="cpu").fit(X_null)
+    assert mn.n_clusters_ == 1 and mn.stats_["n_candidates"] > 1
+    assert np.array_equal(mn.cut(1), np.zeros(len(X_null), dtype=np.int32))
+    assert len(np.unique(mn.cut(2))) == 2
+    assert len(np.unique(mn.cut(mn.stats_["n_candidates"]))) == mn.stats_["n_candidates"]
+
+    # Refitting an existing instance from M > K to N=1 clears sub-canonical state and clamps at 1.
+    m.fit(np.ones((1, 4), dtype=np.float32))
+    assert m.n_clusters_ == 1 and m.stats_["n_candidates"] == 1
+    assert m._candidate_labels is None and m._candidate_joins is None
+    np.testing.assert_array_equal(m.cut(1), np.array([0], dtype=np.int32))
+    np.testing.assert_array_equal(m.cut(5), np.array([0], dtype=np.int32))
+    np.testing.assert_array_equal(m.predict(np.zeros((3, 4), dtype=np.float32), n_clusters=5), np.zeros(3, dtype=np.int32))
+
+    # M == K omits optional candidate arrays from AnnData metadata.
+    ad_one = ad.AnnData(X=np.ones((1, 4), dtype=np.float32))
+    tl.fissure(ad_one, device="cpu")
+    assert "candidate_labels_ref" not in ad_one.uns["fissure"]
+    assert "candidate_joins" not in ad_one.uns["fissure"]
+
+
+def test_finer_than_canonical_cut_packed_quadrature_bounded(monkeypatch, tmp_path):
+    """Above site capacity, fine candidate arrays stay bounded at site count and save cleanly."""
+    ad = pytest.importorskip("anndata")
+    from fissure import _support as support
+
+    monkeypatch.setattr(support, "CAPACITY", 64)
+    rng = np.random.default_rng(31)
+    X = np.vstack([
+        rng.standard_normal((180, 2)),
+        rng.standard_normal((60, 2)) + np.array([15.0, 0.0]),
+    ]).astype(np.float32)
+    m = Fissure(device="cpu").fit(X)
+    kc = m.n_clusters_
+    nc = m.stats_["n_candidates"]
+    assert m.stats_["n_graph_sites"] == 64 and m._is_megascale
+    assert nc > kc
+    assert m._candidate_labels.dtype == np.uint8 and len(m._candidate_labels) == len(X)
+    assert len(m._candidate_labels_ref) == 64
+    for k in range(1, nc + 2):
+        ck = m.cut(k)
+        assert len(np.unique(ck)) == min(k, nc)
+        if k > kc:
+            _assert_refines(ck, m.labels_)
+    adata = ad.AnnData(X=X)
+    tl.fissure(adata, device="cpu")
+    assert len(adata.uns["fissure"]["candidate_labels_ref"]) == 64
+    path = tmp_path / "packed_fine.h5ad"
+    adata.write_h5ad(path)
+    loaded = ad.read_h5ad(path)
+    out = tl.predict(ad.AnnData(X=X[:50]), loaded, n_clusters=nc, device="cpu", copy=True)
+    assert list(out.obs["fissure"].cat.categories) == [str(i) for i in range(nc)]

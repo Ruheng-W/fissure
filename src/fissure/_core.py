@@ -118,6 +118,93 @@ def _ward(mass, centres):
     return joins, height
 
 
+def _canonical_order(z, sites, count):
+    """Order contiguous labels lexicographically by count-weighted site center."""
+    k = int(z.max()) + 1
+    mass = np.bincount(z, weights=count)
+    sums = np.zeros((k, sites.shape[1]))
+    np.add.at(sums, z, sites * count[:, None])
+    centres = sums / mass[:, None]
+    order = np.lexsort(tuple(centres.T[::-1]))
+    return np.argsort(order).astype(np.int32), mass[order], centres[order]
+
+
+def _validate_n_clusters(n_clusters: int) -> int:
+    requested = operator.index(n_clusters)
+    if requested < 1:
+        raise ValueError("n_clusters must be >= 1.")
+    return requested
+
+
+def _collapse(k: int, joins: np.ndarray) -> np.ndarray:
+    """Apply a prefix of child-before-parent joins to k leaves, returning contiguous IDs."""
+    # Every child precedes its parent. Visit parents in reverse order
+    # to map the original leaves without rescanning them at every join.
+    ids = np.arange(k + len(joins), dtype=np.int32)
+    for i in reversed(range(len(joins))):
+        ids[joins[i]] = ids[k + i]
+    return np.unique(ids[:k], return_inverse=True)[1].astype(np.int32)
+
+
+def _fine_hierarchy(z_cand, merges, sites, count):
+    """Order recorded coarsening merges for smallest-margin-first unwinding.
+
+    Relabels candidate leaves lexicographically by count-weighted site center
+    after coarsening, then unwinds the sub-canonical merge forest from its
+    canonical roots via a min-heap keyed by log-margin and canonical smallest
+    leaf IDs. Reversing the unwind order yields a child-before-parent join
+    table so ``cut(k)`` for ``K < k <= M`` applies the same prefix collapse as
+    ``linkage_`` while strictly refining every coarser cut.
+    """
+    if not merges:
+        return None, None
+    m = int(z_cand.max()) + 1
+    s = len(merges)
+    rank, _, _ = _canonical_order(z_cand, sites, count)
+    cand_ref = rank[z_cand]
+    children = [None] * s
+    margins = [0.0] * s
+    min_leaf = list(range(m)) + [0] * s
+    is_child = [False] * (m + s)
+    for idx, (left, right, margin) in enumerate(merges):
+        a = int(rank[left]) if left < m else int(left)
+        b = int(rank[right]) if right < m else int(right)
+        if min_leaf[a] > min_leaf[b]:
+            a, b = b, a
+        children[idx] = (a, b)
+        margins[idx] = float(margin)
+        min_leaf[m + idx] = min_leaf[a]
+        is_child[a] = True
+        is_child[b] = True
+
+    heap = []
+    for u in range(m, m + s):
+        if not is_child[u]:
+            a, b = children[u - m]
+            heapq.heappush(heap, (margins[u - m], min_leaf[a], min_leaf[b], u))
+    unwind = []
+    while heap:
+        _, _, _, u = heapq.heappop(heap)
+        unwind.append(u)
+        for child in children[u - m]:
+            if child >= m:
+                a, b = children[child - m]
+                heapq.heappush(heap, (margins[child - m], min_leaf[a], min_leaf[b], child))
+
+    remap = list(range(m + s))
+    for t, u in enumerate(reversed(unwind)):
+        remap[u] = m + t
+    joins = np.empty((s, 2), dtype=np.int32)
+    for t, u in enumerate(reversed(unwind)):
+        a, b = children[u - m]
+        ra, rb = remap[a], remap[b]
+        if ra > rb:
+            ra, rb = rb, ra
+        joins[t, 0] = ra
+        joins[t, 1] = rb
+    return cand_ref, joins
+
+
 def _hierarchy(w, z, sites, count):
     """Join reported leaves by normalized contact, then by Ward.
 
@@ -125,13 +212,8 @@ def _hierarchy(w, z, sites, count):
     feed back into either the inferred leaf count or their membership.
     """
     k = int(z.max()) + 1
-    mass = np.bincount(z, weights=count)
-    sums = np.zeros((k, sites.shape[1]))
-    np.add.at(sums, z, sites * count[:, None])
-    centres = sums / mass[:, None]
-    order = np.lexsort(tuple(centres.T[::-1]))
-    z = np.argsort(order).astype(np.int32)[z]
-    mass, centres = mass[order], centres[order]
+    rank, mass, centres = _canonical_order(z, sites, count)
+    z = rank[z]
     tree = np.empty((k - 1, 4))
     nodes = np.arange(k)
     leaves = np.ones(k, dtype=np.int64)
@@ -174,6 +256,9 @@ class Fissure:
         self.stats_ = {}
         self._X_ref = None
         self._labels_ref = None
+        self._candidate_labels = None
+        self._candidate_labels_ref = None
+        self._candidate_joins = None
         self._rho_ref = None
         self._tau2_ref = None
         self._counts_ref = None
@@ -198,23 +283,31 @@ class Fissure:
             tree = np.empty((0, 4))
             rho, tau = np.zeros(len(z)), np.ones(len(z))
             width, comparisons, candidates = 0, 0, 1
+            cand_ref, cand_joins = None, None
         else:
             eigenvalues = x.span()
             w, energy, variation, dist, clock = graph(sites, count, dev, len(eigenvalues))
             width = dist.shape[1]
             rho, tau = shell(dist)
-            z = propose(w)
-            candidates = int(z.max()) + 1
-            z, comparisons = coarsen(x, eigenvalues, owner, z, w, energy, variation, clock)
+            z_cand = propose(w)
+            candidates = int(z_cand.max()) + 1
+            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock)
             z, tree = _hierarchy(w, z, sites, count)
-            del w, energy, variation, dist
+            cand_ref, cand_joins = _fine_hierarchy(z_cand, merges, sites, count)
+            del w, energy, variation, dist, z_cand, merges
 
         origin, unit, mean = x.origin, x.unit, x.mean
         del x
         labels = np.empty(len(owner), dtype=np.int32)
         for slot in tiles(len(owner), 1):
             labels[slot] = z[owner[slot]]
+        candidate_labels = None
+        if cand_ref is not None:
+            candidate_labels = np.empty(len(owner), dtype=np.min_scalar_type(candidates - 1))
+            for slot in tiles(len(owner), 1):
+                candidate_labels[slot] = cand_ref[owner[slot]]
         self.labels_ = labels
+        self._candidate_labels = candidate_labels
         self.n_clusters_ = int(z.max()) + 1
         self.linkage_ = tree
         self.stats_ = {
@@ -230,6 +323,7 @@ class Fissure:
         self._is_megascale = len(sites) < len(owner)
         self._X_ref = sites
         self._labels_ref, self._counts_ref = z, count
+        self._candidate_labels_ref, self._candidate_joins = cand_ref, cand_joins
         self._rho_ref, self._tau2_ref = rho, tau
         self._k_ref = width
         return self
@@ -239,23 +333,34 @@ class Fissure:
         return self.fit(X).labels_
 
     def _leaf_to_coarse_map(self, n_clusters: int) -> np.ndarray:
-        requested = operator.index(n_clusters)
-        if requested < 1:
-            raise ValueError("n_clusters must be >= 1.")
+        requested = _validate_n_clusters(n_clusters)
         k = self.n_clusters_
-        # Every child precedes its parent. Visit parents in reverse order
-        # to map the original leaves without rescanning them at every join.
         joins = self.linkage_[:max(0, k - requested), :2].astype(np.intp)
-        ids = np.arange(k + len(joins), dtype=np.int32)
-        for i in reversed(range(len(joins))):
-            ids[joins[i]] = ids[k + i]
-        return np.unique(ids[:k], return_inverse=True)[1].astype(np.int32)
+        return _collapse(k, joins)
+
+    def _fine_to_cut_map(self, n_clusters: int) -> np.ndarray:
+        requested = _validate_n_clusters(n_clusters)
+        m = self.n_clusters_ + len(self._candidate_joins)
+        return _collapse(m, self._candidate_joins[:max(0, m - requested)])
 
     def cut(self, n_clusters: int) -> np.ndarray:
-        """Return exactly n_clusters groups, up to the inferred leaf count."""
+        """Return exactly n_clusters groups, up to ``stats_['n_candidates']``.
+
+        For ``1 <= n_clusters <= n_clusters_``, slices ``linkage_`` directly.
+        For ``n_clusters_ < n_clusters <= stats_['n_candidates']``, unwinds
+        the recorded coarsening merges in ascending log-margin order, strictly
+        refining ``labels_``. Larger requests clamp at ``stats_['n_candidates']``.
+        """
         if self.labels_ is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
-        return self._leaf_to_coarse_map(n_clusters)[self.labels_]
+        requested = _validate_n_clusters(n_clusters)
+        if requested <= self.n_clusters_ or self._candidate_labels is None:
+            return self._leaf_to_coarse_map(requested)[self.labels_]
+        mapping = self._fine_to_cut_map(requested)
+        labels = np.empty(len(self.labels_), dtype=np.int32)
+        for slot in tiles(len(labels), 1):
+            labels[slot] = mapping[self._candidate_labels[slot]]
+        return labels
 
     def _transform(self, x):
         # Reject an unrepresentable distance before ranking; overflowing
@@ -266,7 +371,7 @@ class Fissure:
             raise ValueError("X_new is outside the numerical range of this reference.")
         return q
 
-    def _vote(self, x):
+    def _vote(self, x, labels_ref=None, n_classes=None):
         """Shepard interpolation of closed-neighbourhood affinities."""
         # Squared distances, accumulated over all features and relative
         # to the narrowest reference shell, must fit in binary64. This is
@@ -290,14 +395,16 @@ class Fissure:
         # At contact this is 1 on the exact matches and 0 elsewhere.
         ratio = np.divide(rho[:, None], dist, out=np.ones_like(dist), where=dist > 0)
         weight = np.exp(score - score.max(axis=1, keepdims=True)) * ratio**2
-        probs = np.zeros((len(x), self.n_clusters_))
-        np.add.at(probs, (np.arange(len(x))[:, None], self._labels_ref[ids]), weight)
+        target = self._labels_ref if labels_ref is None else labels_ref
+        width_out = self.n_clusters_ if n_classes is None else n_classes
+        probs = np.zeros((len(x), width_out))
+        np.add.at(probs, (np.arange(len(x))[:, None], target[ids]), weight)
         probs /= probs.sum(axis=1, keepdims=True)
         # Ratio of total query energy to the neighbours' reference energy.
         novelty = np.sqrt(d2.sum(axis=1) / (floor2 + shell2).sum(axis=1))
         return probs.astype(np.float32), novelty
 
-    def _transfer(self, X_new, *, probabilities):
+    def _transfer(self, X_new, *, probabilities, labels_ref=None, n_classes=None):
         if self._X_ref is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
         array = X_new.tocsr() if sparse.issparse(X_new) else np.asarray(X_new)
@@ -305,18 +412,21 @@ class Fissure:
         if array.ndim != 2 or array.shape[1] != d:
             raise ValueError(f"X_new must have shape (Nq, {d}), got {array.shape}.")
         n = array.shape[0]
+        width_out = self.n_clusters_ if n_classes is None else n_classes
         if probabilities:
-            pred = np.empty((n, self.n_clusters_), dtype=np.float32)
+            pred = np.empty((n, width_out), dtype=np.float32)
             conf = None
         else:
             pred = np.empty(n, dtype=np.int32)
             conf = np.empty(n, dtype=np.float32)
         novelty = np.empty(n, dtype=np.float64)
-        for slot in tiles(n, d + self.n_clusters_ + self._k_ref):
+        for slot in tiles(n, d + width_out + self._k_ref):
             raw = _read(array, slot)
             if not np.isfinite(raw).all():
                 raise ValueError("X_new contains NaN or infinite values.")
-            vote, novelty[slot] = self._vote(self._transform(raw))
+            vote, novelty[slot] = self._vote(
+                self._transform(raw), labels_ref=labels_ref, n_classes=width_out
+            )
             if probabilities:
                 pred[slot] = vote
             else:
@@ -324,16 +434,33 @@ class Fissure:
                 conf[slot] = vote.max(axis=1)
         return pred, conf, novelty
 
+    def _transfer_cut(self, X_new: np.ndarray, n_clusters: Optional[int]):
+        if self._X_ref is None:
+            raise RuntimeError("Fissure instance is not fitted yet.")
+        if n_clusters is None:
+            pred, conf, novelty = self._transfer(X_new, probabilities=False)
+            return pred, conf, novelty, self.n_clusters_
+        requested = _validate_n_clusters(n_clusters)
+        if requested > self.n_clusters_ and self._candidate_joins is not None and len(self._candidate_joins):
+            mapping = self._fine_to_cut_map(requested)
+            n_cats = min(self.n_clusters_ + len(self._candidate_joins), requested)
+            ref_labels = mapping[self._candidate_labels_ref]
+            pred, conf, novelty = self._transfer(
+                X_new, probabilities=False, labels_ref=ref_labels, n_classes=n_cats
+            )
+            return pred, conf, novelty, n_cats
+        pred, conf, novelty = self._transfer(X_new, probabilities=False)
+        pred = self._leaf_to_coarse_map(requested)[pred]
+        return pred, conf, novelty, min(self.n_clusters_, requested)
+
     def predict_proba(self, X_new: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return normalized leaf votes and relative distance, without refitting."""
         probs, _, novelty = self._transfer(X_new, probabilities=True)
         return probs, novelty
 
     def predict(self, X_new: np.ndarray, n_clusters: Optional[int] = None) -> np.ndarray:
-        """Transfer labels, optionally mapped to the same IDs as ``cut(k)``."""
-        labels, _, _ = self._transfer(X_new, probabilities=False)
-        if n_clusters is not None:
-            labels = self._leaf_to_coarse_map(n_clusters)[labels]
+        """Transfer labels, optionally matching the IDs of ``cut(n_clusters)``."""
+        labels, _, _, _ = self._transfer_cut(X_new, n_clusters)
         return labels
 
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.1 (2026-12-19)
+
+- Exposed finer-than-canonical `cut(k)` slicing for `k > K_canonical` by recording each accepted `(left, right, log_margin)` merge in `coarsen()` and unwinding the sub-canonical proposal forest in ascending log-margin order (with canonical tie-breaking, HDF5-safe `h5ad` persistence, and graceful clamping on legacy files). Canonical `labels_`, `linkage_`, `cut(1..K_canonical)`, `predict()`, and `predict_proba()` remain 100% bit-identical to `v0.7.0` (`0` GPU VRAM delta).
+- Updated `METHOD.md` 1-to-1 and added regression tests in `tests/test_fissure.py` (`57/57` passing). Note: finer-cut order (`k > K_canonical`) is not strictly invariant to duplicating every row.
+
 ## v0.7.0 (2026-12-18)
 
 - Community credit: thanks to `@birnayt` for PR #7 (merged ahead of v0.7.0) and PR #8; `v0.7.0` supersedes both directly (878 MB full CPU RSS at 150,001x16 via tiled quadrature; detached micro-clusters resolved cleanly without a `min_sz` floor).

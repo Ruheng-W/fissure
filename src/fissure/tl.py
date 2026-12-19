@@ -71,7 +71,7 @@ def fissure(
     Stores strictly HDF5/h5ad-serializable data:
       - ``adata.obs[key_added]``: categorical cluster labels (``"0"``, ``"1"``, ...)
       - ``adata.uns[key_added]``: dict containing ``params``, ``n_clusters``, ``linkage``, ``stats``,
-        and compact frozen reference arrays needed for ``fissure.tl.predict()`` after ``write_h5ad()``.
+        compact frozen reference arrays, and (when ``n_candidates > n_clusters``) the site-level sub-canonical merge tree needed for ``fissure.tl.predict()`` after ``write_h5ad()``.
     """
     target = adata.copy() if copy else adata
     source = _representation(target, use_rep)
@@ -97,6 +97,9 @@ def fissure(
     # Save the bounded reference itself, not a machine-dependent sort recipe.
     uns_payload["X_ref"] = np.asarray(model._X_ref, dtype=np.float64)
     uns_payload["counts_ref"] = model._counts_ref
+    if model._candidate_joins is not None and len(model._candidate_joins):
+        uns_payload["candidate_labels_ref"] = np.asarray(model._candidate_labels_ref, dtype=np.int32)
+        uns_payload["candidate_joins"] = np.asarray(model._candidate_joins, dtype=np.int32)
 
     target.uns[key_added] = uns_payload
     return target if copy else None
@@ -170,6 +173,9 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     model._tau2_ref = np.asarray(meta["tau2_ref"], dtype=np.float64)
     model._k_ref = int(meta["k_ref"])
     model._is_megascale = bool(meta["is_megascale"])
+    if "candidate_labels_ref" in meta and "candidate_joins" in meta:
+        model._candidate_labels_ref = np.asarray(meta["candidate_labels_ref"], dtype=np.int32)
+        model._candidate_joins = np.asarray(meta["candidate_joins"], dtype=np.int32)
     if "X_ref" in meta:
         if len(ref.obs) != model.stats_.get("n_observations", len(ref.obs)):
             raise ValueError("Reference AnnData shape does not match fitted Fissure metadata; refit this subset.")
@@ -223,11 +229,7 @@ def predict(
     else:
         source = _representation(target, use_rep)
     X_new = _extract_matrix(target, source)
-    pred, conf, novelty = model._transfer(X_new, probabilities=False)
-    n_cats = model.n_clusters_
-    if n_clusters is not None:
-        pred = model._leaf_to_coarse_map(n_clusters)[pred]
-        n_cats = min(n_cats, n_clusters)
+    pred, conf, novelty, n_cats = model._transfer_cut(X_new, n_clusters)
     target.obs[key_added] = _categorical(pred, n_cats)
     target.obs[f"{key_added}_confidence"] = conf.astype(np.float32)
     target.obs[f"{key_added}_novelty"] = novelty
