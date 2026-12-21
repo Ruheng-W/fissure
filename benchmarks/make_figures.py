@@ -91,7 +91,7 @@ def f3(x):
 
 # ---------------------------------------------------------------- plate 1
 ADV_NAMES = {"traj": "trajectory", "line": "line", "ring": "ring", "cauchy": "Cauchy", "banana": "banana",
-             "swiss": "Swiss roll", "sheet": "sheet"}
+             "swiss": "Swiss roll", "sheet": "sheet", "paired": "small-N", "depth": "depth"}
 
 
 def multiseed_note(adv):
@@ -101,20 +101,27 @@ def multiseed_note(adv):
     counted together with the range of their sizes read from the key names.
     """
     import re
-    multi, single, sizes = [], [], []
+    multi, single, sizes = {}, [], []
     for key, val in adv.items():
         ok, tot = (int(v) for v in str(val).split("/"))
         if tot > 1:
-            multi.append(f"{ADV_NAMES.get(key.split('_')[0], key.split('_')[0])} {ok}/{tot}")
+            stem = key.split("_")[0]
+            name = ADV_NAMES.get(stem, stem)
+            o, t = multi.get(name, (0, 0))
+            multi[name] = (o + ok, t + tot)
         else:
             single.append(ok)
             m = re.search(r"_(\d+)([kM])(?:_|$)", key)
             if m:
                 sizes.append((int(m.group(1)) * (1000 if m.group(2) == "k" else 1000000), m.group(1) + m.group(2)))
+    multi = [f"{n} {o}/{t}" for n, (o, t) in multi.items()]
     lines = []
     if multi:
         lines.append("Fresh seeds giving 1 cluster: " + multi[0] + ",")
-        lines.append(", ".join(multi[1:]))
+        rest = multi[1:]
+        while rest:  # at most four per line, so the note stays inside the plate's right edge
+            lines.append(", ".join(rest[:4]) + ("," if len(rest) > 4 else ""))
+            rest = rest[4:]
     if single:
         rng = f", {min(sizes)[1]}\u2013{max(sizes)[1]} points" if sizes else ""
         lines.append(f"{sum(single)} of {len(single)} tested skewed/heavy-tailed, {min(sizes)[1]}\u2013{max(sizes)[1]}: K = 1"
@@ -330,8 +337,11 @@ def plate1(D, SC, BL, out):
     axF2.plot([a["N"], b["N"]], [a["time_s"], a["time_s"] * b["N"] / a["N"]], "--", color=GREY, lw=0.8)
     axF2.text(1.25e7, a["time_s"] * b["N"] / a["N"], "linear", fontsize=6.3, color=GREY, ha="left", va="center")
     axF2.set_xscale("log"); axF2.set_yscale("log")
-    axF2.set_xlim(5e5, 2.4e7); axF2.set_ylim(2.5, 130)
-    axF2.set_xticks([1e6, 1e7], ["1M", "10M"]); axF2.set_yticks([10, 100], ["10", "100"])
+    lin = a["time_s"] * b["N"] / a["N"]
+    y_lo = 10.0 ** np.floor(np.log10(min(a["time_s"], b["time_s"]) / 2.5))
+    axF2.set_xlim(5e5, 2.4e7); axF2.set_ylim(y_lo, lin * 1.6)
+    axF2.set_xticks([1e6, 1e7], ["1M", "10M"]); dec = [10.0 ** e for e in range(int(np.ceil(np.log10(y_lo))), int(np.floor(np.log10(lin * 1.6))) + 1)]
+    axF2.set_yticks(dec, [f"{d:g}" for d in dec])
     axF2.minorticks_off()
     axF2.set_xlabel("Points (20 groups, rarest 0.05%)"); axF2.set_ylabel("GPU seconds\n(log scale)")
     axF2.annotate(f"{rnd(a['time_s'], 1)} s\n{rnd(a['peak_vram_gb'], 1)} GB", xy=(a["N"], a["time_s"]), xytext=(0, 6),
@@ -520,7 +530,7 @@ def plate2(D, SC, BL, out):
     axE.text(mx[0] * 1.2, my[0] * 0.78, "FISSURE, GPU\nsynthetic, 20 groups",
              fontsize=6.3, color=NAVY, ha="center", va="top", linespacing=1.25)
     axE.set_xscale("log"); axE.set_yscale("log")
-    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.05, 120)
+    axE.set_xlim(1.7e3, 2.2e7); axE.set_ylim(0.05, max(120, my.max() * 1.9))
     axE.set_xticks([1e4, 1e5, 1e6, 1e7], ["10k", "100k", "1M", "10M"])
     axE.set_yticks([0.1, 1, 10, 100], ["0.1", "1", "10", "100"]); axE.minorticks_off()
     axE.set_xlabel("Points clustered (log scale)"); axE.set_ylabel("Seconds (log scale)")

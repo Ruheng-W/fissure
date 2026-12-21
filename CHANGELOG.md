@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0] - 2026-12-20
+
+### Added
+- **Disconnected-component Markov direct sum (`_core.py`, `tl.py`):** Infers each disconnected component of the reversible contact graph on its own empirical support and composes global `linkage_`, fine `cut(k)`, online `predict_proba()`, and `h5ad` round-trips canonically (7/7 disconnected 50–100 SD context stacks at ARI 1.000; 10M 24-class nested atlas at macro-F1 0.982, 0.005% rare F1 0.921, 0.20 GB VRAM; bit-identical on all single-component datasets).
+- **Exact DC Schur-complement parallel bypass (`_stats.py:_dc_bypass`):** Restores deleted parallel quotient paths via the exact `s = 0` Laplacian Schur complement (`kappa = C_DC(i, j) / Q_ij`) with `lstsq` fallback on extreme weight ratios, exact Rayleigh upper-bound skipping, and unique merge IDs (`generation[i] = k + len(merges)`). Eliminates 50D 200k skewed-axis shattering (0/18 across eval + fresh seeds; 15/15 README skewed/heavy-tailed nulls K = 1) and reduces Zeisel log1p depth splits from 10/10 to 6/10.
+- **Finite-sample 1-stage Wishart effective-rank contraction (`_stats.py`):** Applies leading-order per-block Wishart contraction `h_i / (h_i + d)` (`h_i = m_i - 1`) to radial excess rate and scale-volume dimension, rescuing `mixology_sc_dropseq` (K 1 → 3, ARI 0.000 → 0.870) at 0/40 small-N nulls and 0 extra over-split open datasets (over/exact/under 3/8/6).
+- **Empty `(N, 0)` latent handling (`_core.py`):** Zero-column matrices emit a `UserWarning` and return a valid K = 1 model supporting `cut()`, `predict()`, `predict_proba()`, and `tl.fissure()`.
+- **Integer-checked AnnData depth-association diagnostics (`tl.py`):** Records `adata.uns[key_added]["depth_association"]` (`source`, `split_spearman_r`, `cluster_eta2`) strictly from verified integer count matrices or explicit library-size columns, emitting a `UserWarning` when `layers['counts']` holds non-integer floats, recording `source="none"` quietly on plain float `raw.X`/`adata.X`, and skipping backed HDF5/Zarr matrices with `source="backed_skipped"` (zero clustering veto).
+
+### Changed / Honest Tradeoffs
+- Open constant-cliff rows remaining: 0 (`s = 0` exact DC Schur has zero new tunable constants; perturbing `kappa - 1` gives 4/18 skewed splits at 0.5x and 0/18 at 1x/2x/4x).
+- Exact DC full-graph resistance trades `davie2018_drosophila_57k` (ARI 0.251 → 0.158), `fmnist_70k` (0.496 → 0.448), `digits` (0.876 → 0.829), `human_lung` (0.484 → 0.471), `paul15` (0.170 → 0.146), `heart_60k` (0.256 → 0.250, rare F1 0.253 → 0.217), `hydra_22k` (0.645 → 0.637; online test ARI 0.576 → 0.477), `immune_33k` (0.418 → 0.417), and `zheng_facs_rare_0p5pct` (0.980 → 0.957), moving the 9-dataset table mean from 0.504 to 0.493 while lifting the 17-dataset open mean ARI from 0.686 to 0.732 and cutting open nulls from 20/105 to 7/105.
+- Exact per-component support increases multi-component GPU wall time (`hierarchical_tree_30k` 1.36 → 4.75 s, `multiscale_imbalanced_40k` 1.88 → 5.06 s, 20-component flat 1M/10M 5.89 / 29.59 s → 101.0 / 218.1 s at 0.20 GB VRAM) and adds ~40 MB peak RSS while leaving single-component datasets unchanged.
+
 ## v0.7.1 (2026-12-19)
 
 - Exposed finer-than-canonical `cut(k)` slicing for `k > K_canonical` by recording each accepted `(left, right, log_margin)` merge in `coarsen()` and unwinding the sub-canonical proposal forest in ascending log-margin order (with canonical tie-breaking, HDF5-safe `h5ad` persistence, and graceful clamping on legacy files). Canonical `labels_`, `linkage_`, `cut(1..K_canonical)`, `predict()`, and `predict_proba()` remain 100% bit-identical to `v0.7.0` (`0` GPU VRAM delta).

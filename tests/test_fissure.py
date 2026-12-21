@@ -601,3 +601,196 @@ def test_finer_than_canonical_cut_packed_quadrature_bounded(monkeypatch, tmp_pat
     loaded = ad.read_h5ad(path)
     out = tl.predict(ad.AnnData(X=X[:50]), loaded, n_clusters=nc, device="cpu", copy=True)
     assert list(out.obs["fissure"].cat.categories) == [str(i) for i in range(nc)]
+
+
+def test_v080_disconnected_components_context_invariance(tmp_path):
+    """Verify disconnected components factor exactly (fails if component factorization is reverted)."""
+    import anndata as ad
+    from scipy.cluster.hierarchy import is_valid_linkage
+    from fissure import tl
+
+    rng = np.random.default_rng(101)
+    Xa = np.vstack([rng.standard_normal((200, 20)) * 0.6 + np.eye(1, 20, i)[0] * 3.8 for i in range(4)]).astype(np.float32)
+    Xb = np.vstack([rng.standard_normal((140, 20)) * 0.75 + np.eye(1, 20, i + 4)[0] * 3.4 for i in range(3)]).astype(np.float32)
+    Xb[:, 0] += 250.0
+    Xab = np.vstack([Xa, Xb])
+
+    ma = Fissure(device="cpu").fit(Xa)
+    mb = Fissure(device="cpu").fit(Xb)
+    mab = Fissure(device="cpu").fit(Xab)
+    assert ma.n_clusters_ == 4 and mb.n_clusters_ == 3
+    assert mab.stats_.get("n_components", 1) >= 2
+    assert mab.n_clusters_ == ma.n_clusters_ + mb.n_clusters_
+    assert adjusted_rand_score(ma.labels_, mab.labels_[:len(Xa)]) == 1.0
+    assert adjusted_rand_score(mb.labels_, mab.labels_[len(Xa):]) == 1.0
+    assert is_valid_linkage(mab.linkage_)
+
+    perm = rng.permutation(len(Xab))
+    mp = Fissure(device="cpu").fit(Xab[perm])
+    inv = np.argsort(perm)
+    assert np.array_equal(mab.labels_, mp.labels_[inv])
+    assert np.array_equal(mab.linkage_, mp.linkage_)
+    for k in range(1, mab.stats_["n_candidates"] + 1):
+        assert np.array_equal(mab.cut(k), mp.cut(k)[inv])
+
+    adata = ad.AnnData(X=np.zeros((len(Xab), 4), dtype=np.float32), obsm={"X_pca": Xab})
+    tl.fissure(adata, device="cpu")
+    p = tmp_path / "cc_ref.h5ad"
+    adata.write_h5ad(p)
+    re = ad.read_h5ad(p)
+    q = ad.AnnData(X=np.zeros((20, 4), dtype=np.float32), obsm={"X_pca": Xab[:20]})
+    tl.predict(q, re)
+    assert np.array_equal(q.obs["fissure"].astype(int).to_numpy(), mab.labels_[:20])
+
+
+def test_v080_pure_dc_bypass_skewed_200k_and_wishart_small_n():
+    """Mutant-proof guards for BOTH pure DC Schur bypass AND 1-stage Wishart contraction."""
+    rng = np.random.default_rng(206100)
+    X_skew = rng.gamma(0.5, 1.0, size=(200000, 50)).astype(np.float32)
+    assert Fissure(device="cpu").fit(X_skew).n_clusters_ == 1
+
+    from fissure import _stats, _support, _graph, _propose
+    r_w = np.random.default_rng(2026)
+    X_sn = np.vstack([
+        r_w.standard_normal((75, 50)) * 0.75 + np.eye(1, 50, i)[0] * 3.2
+        for i in range(3)
+    ]).astype(np.float32)
+    xr = _support.Rows(X_sn)
+    sites, owner, count = _support.quadrature(xr, "cpu")
+    ev = xr.span()
+    w, _, _, _, _ = _graph.graph(sites, count, "cpu", len(ev))
+    z0 = _propose.propose(w)
+    q0 = _propose.contract(w, z0)
+    v0 = np.asarray(q0.sum(axis=1)).ravel()
+    parts = [None] * len(v0)
+    for bi, blk in _stats._blocks(xr, z0, owner):
+        mu = blk.mean(axis=0); dl = blk - mu
+        pt = _stats._Moments(len(blk), mu, dl.T @ dl)
+        parts[bi] = pt if parts[bi] is None else parts[bi].join(pt)
+    within = sum(pt.scatter for pt in parts)
+    within.flat[:: 51] += 1e-3
+    dim_arr, _, _ = _stats._radial_noise(xr, z0, owner, parts, within, q0, v0)
+    assert isinstance(dim_arr, np.ndarray) and dim_arr.ndim == 1
+    assert float(dim_arr.max()) < 50.0 * 0.85
+
+
+def test_v080_empty_zero_column_latent_and_tl_integer_depth(tmp_path):
+    """Verify (N, 0) empty latent handling and strict integer-count check in tl.fissure."""
+    import warnings
+    import anndata as ad
+    from scipy import sparse
+    from fissure import tl
+
+    for X0, Xq in [
+        (np.empty((80, 0), dtype=np.float32), np.empty((16, 0), dtype=np.float32)),
+        (sparse.csr_matrix((80, 0), dtype=np.float32), sparse.csr_matrix((16, 0), dtype=np.float32)),
+    ]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            m = Fissure(device="cpu").fit(X0)
+        assert any(issubclass(w.category, UserWarning) and "0 features" in str(w.message) for w in caught)
+        assert m.n_clusters_ == 1 and np.all(m.labels_ == 0) and m.linkage_.shape == (0, 4)
+        assert np.all(m.cut(4) == 0)
+        probs, nov = m.predict_proba(Xq)
+        assert probs.shape == (16, 1) and np.allclose(probs, 1.0) and np.allclose(nov, 0.0)
+        assert np.all(m.predict(Xq) == 0)
+
+    rng = np.random.default_rng(7)
+    X_pca = np.vstack([rng.standard_normal((100, 10)), rng.standard_normal((100, 10)) + 8.0]).astype(np.float32)
+    float_counts = np.log1p(rng.exponential(5.0, size=(200, 20))).astype(np.float32)
+    ad_float = ad.AnnData(X=float_counts, layers={"counts": float_counts}, obsm={"X_pca": X_pca})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tl.fissure(ad_float, device="cpu")
+    assert any(issubclass(w.category, UserWarning) and "non-integer" in str(w.message) for w in caught)
+    assert ad_float.uns["fissure"]["depth_association"]["source"] == "none"
+
+    int_counts = rng.poisson(3.0, size=(200, 20)).astype(np.float32)
+    int_counts[100:] *= 4.0
+    ad_int = ad.AnnData(X=float_counts, layers={"counts": sparse.csr_matrix(int_counts)}, obsm={"X_pca": X_pca})
+    tl.fissure(ad_int, device="cpu")
+    da = ad_int.uns["fissure"]["depth_association"]
+    assert da["source"] == "layers['counts']"
+    assert len(da["split_spearman_r"]) == 1 and da["split_spearman_r"][0] > 0.7
+    p_h5 = tmp_path / "depth_int.h5ad"
+    ad_int.write_h5ad(p_h5)
+    re = ad.read_h5ad(p_h5)
+    assert re.uns["fissure"]["depth_association"]["source"] == "layers['counts']"
+
+
+def test_v080_orientation_sign_and_orthogonal_rotation_invariance():
+    """Verify exact ARI=1.000000 under -X, random column-sign flips, and 30D orthogonal QR rotations."""
+    rng = np.random.default_rng(77)
+    X = np.vstack([
+        rng.standard_normal((160, 30)) * 0.5 + np.eye(1, 30, i)[0] * 4.5
+        for i in range(4)
+    ]).astype(np.float32)
+    m0 = Fissure(device="cpu").fit(X)
+    assert m0.n_clusters_ == 4
+
+    # Negation -X
+    mn = Fissure(device="cpu").fit(-X)
+    assert mn.n_clusters_ == m0.n_clusters_ and adjusted_rand_score(m0.labels_, mn.labels_) == 1.0
+
+    # Random column-sign flips
+    signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=X.shape[1])
+    ms = Fissure(device="cpu").fit(X * signs)
+    assert ms.n_clusters_ == m0.n_clusters_ and adjusted_rand_score(m0.labels_, ms.labels_) == 1.0
+
+    # Random 30D orthogonal rotation X @ Q
+    Q, _ = np.linalg.qr(rng.standard_normal((30, 30)))
+    mr = Fissure(device="cpu").fit((X.astype(np.float64) @ Q).astype(np.float32))
+    assert mr.n_clusters_ == m0.n_clusters_ and adjusted_rand_score(m0.labels_, mr.labels_) == 1.0
+
+
+def test_v080_tl_backed_sparse_and_large_float_non_integer(tmp_path):
+    """Verify tl.fissure works on backed='r' sparse AnnData and rejects large non-integer floats."""
+    import warnings
+    import anndata as ad
+    from scipy import sparse
+    from fissure import tl
+
+    rng = np.random.default_rng(19)
+    X_pca = np.vstack([rng.standard_normal((80, 8)), rng.standard_normal((80, 8)) + 7.0]).astype(np.float32)
+    X_sp = sparse.random(160, 50, density=0.1, format="csr", random_state=rng, dtype=np.float32)
+    p_backed = tmp_path / "backed_sparse.h5ad"
+    ad.AnnData(X=X_sp, obsm={"X_pca": X_pca}).write_h5ad(p_backed)
+    ad_b = ad.read_h5ad(p_backed, backed="r")
+    try:
+        tl.fissure(ad_b, device="cpu")
+        assert ad_b.uns["fissure"]["n_clusters"] == 2
+        assert ad_b.uns["fissure"]["depth_association"]["source"] == "backed_skipped"
+    finally:
+        ad_b.file.close()
+
+    # Large non-integer floats (> 60,000) in layers['counts'] must be rejected (no rtol loophole)
+    big_float = np.full((160, 8), 65000.25, dtype=np.float32)
+    big_float[80:] += 1000.0
+    ad_big = ad.AnnData(X=X_pca, layers={"counts": big_float}, obsm={"X_pca": X_pca})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tl.fissure(ad_big, device="cpu")
+    assert any(issubclass(w.category, UserWarning) and "layers['counts']" in str(w.message) for w in caught)
+    assert ad_big.uns["fissure"]["depth_association"]["source"] == "none"
+
+
+def test_v080_dc_bypass_weak_contact_exact_without_warning():
+    """Verify _dc_bypass preserves exact kappa=1.5 down to w=1e-20 with a heavy dead-end branch."""
+    import warnings
+    from fissure._stats import _dc_bypass
+
+    for w in (1e-3, 1e-12, 1e-16, 1e-20, 1e-30):
+        # Pair (0, 1) linked directly by w and through block 2 by (w, w), plus heavy dead-end 3-4 off block 0
+        links = [
+            {1: w, 2: w, 3: 1.0},
+            {0: w, 2: w},
+            {0: w, 1: w},
+            {0: 1.0, 4: 1.0},
+            {3: 1.0},
+        ]
+        ext = np.array([2.0 * w + 1.0, 2.0 * w, 2.0 * w, 2.0, 1.0], dtype=np.float64)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            kappa = _dc_bypass(links, 0, 1, ext)
+        assert len(caught) == 0, f"Unexpected warning at w={w}: {caught}"
+        assert abs(kappa - 1.5) < 1e-12, f"Expected kappa=1.5 at w={w}, got {kappa}"

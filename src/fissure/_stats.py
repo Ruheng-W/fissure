@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from numba import njit
+from scipy.linalg import LinAlgWarning as _LinAlgWarning, solve as _solve_spd
 from scipy.special import expit, log_ndtr
 
 from ._propose import _groups, contract
@@ -152,13 +154,17 @@ def _radial_noise(x, labels, owner, parts, within, quotient, volume):
     )
     effect = max(0.0, shares @ (log_ratio - explained))
     error = math.sqrt((shares * shares) @ variance)
-    rate = 1.0 + d / 2.0
+    # Finite-sample Wishart effective-rank contraction for each m-row block
+    # (df = m_i - 1) in d dimensions: E[tr(T^2)] ~ 1/d + 1/h -> h / (h + d).
+    dof = np.maximum(0.0, counts - 1.0)
+    contraction = dof / (dof + d)
+    rate = 1.0 + 0.5 * d * float(shares @ contraction)
     if effect and error:
         a = effect / error - rate * error
         log_bf = math.log(rate * error) + 0.5 * math.log(2 * math.pi) + log_ndtr(a) + 0.5 * a * a
         effect *= expit(log_bf)
     excess = rate * math.expm1(effect)
-    return dimension, excess / (1.0 + excess), np.exp(-log_ratio)
+    return dimension * contraction, excess / (1.0 + excess), np.exp(-log_ratio)
 
 
 def _uncertainty(quotient, volume, dimension, excess, reliability):
@@ -177,7 +183,7 @@ def _uncertainty(quotient, volume, dimension, excess, reliability):
     norm2 = np.asarray(walk.multiply(walk).sum(axis=1)).ravel() - pi
     retained = np.clip(norm2 / (1.0 - pi), np.finfo(float).eps, 1.0)
     losses = np.log1p(excess * (1.0 - retained) / retained)
-    inflation = 0.5 * dimension * (pi @ losses)
+    inflation = 0.5 * float(pi @ (dimension * losses))
     # Effective contrast count sum_ij rel[i] Q[i,j]^2 rel[j], weighting each
     # block's radial reliability by its own 1-step variance retention R_i so
     # weakly retained heavy-tail cones cannot accumulate O(K) phantom witnesses.
@@ -404,18 +410,8 @@ class _Background:
         cost = expit(-noise) * np.logaddexp(0.0, evidence - entropy) / mass
         return cost, missing, noise, duration
 
-    def overlap(self, left, right, residual):
-        """Profile a shared geometry over the unknown origin of a jump.
-
-        The log affinities are in units of unrelated profiles. If a jump
-        comes from motion along a continuous chart, location can be
-        arbitrary. The relative weight of a scale observation
-        depends on the energy aligned with the step and the missing scale
-        information. If the centres are informative,
-        the full location-and-scale affinity is observable. Profile the
-        mixing probability: the maximum of a linear mixture is attained
-        at an endpoint. Both use the same estimated scale discrepancy.
-        """
+    def _overlap_terms(self, left, right):
+        """Residual-independent terms of the shared-geometry log overlap."""
         # Fitting the centre spends one degree of freedom. Add one prior
         # observation at the mean squared radius, for m-1+1 = m in total.
         av = (left.scatter.trace() + self.variance) / left.count
@@ -431,21 +427,26 @@ class _Background:
         information = 0.5 * self.rank * fraction * fraction
         log_precision = math.log(information) - math.log1p(information) if information else -math.inf
         resolved = log_precision + background - distance - shape
+        innovation, missing, noise, duration = self._innovation(left, right)
+        resolved -= innovation
+        return resolved, shape, innovation, missing, noise, duration
+
+    @staticmethod
+    def _eval_overlap(terms, residual):
         # The odds of an unresolved scale on a chart are the energy
         # orthogonal to the observed step relative to the unit energy
         # along it: C*R - 1. Condition these odds and the uncertainty
         # volume on exactly the same missing fraction. Only the
         # unresolved part is neutral to a change of scale.
-        innovation, missing, noise, duration = self._innovation(left, right)
+        resolved, shape, innovation, missing, noise, duration = terms
         odds = residual * missing
         log_odds = math.log(odds) if odds else -math.inf
         chart = np.logaddexp(log_odds, -shape) - math.log1p(odds)
         # An observed jump pays the full unexplained displacement. Along
         # a chart only the aligned rate is observable; averaging its
         # survival over unit exponential time gives 1 / (1 + rate).
-        resolved -= innovation
         chart += duration - math.log1p(innovation / (1.0 + residual))
-        return np.logaddexp(noise, max(resolved, chart))
+        return float(np.logaddexp(noise, max(resolved, chart)))
 
 
 def _background(x, eigenvalues, labels, owner, quotient, volume):
@@ -602,27 +603,80 @@ def _interface(variation, voltage, current, volumes, mass, resistance, cut):
     return best / mean_flow
 
 
-def _merge(w, energy, variation, left, right, background, a, b, log_clock):
-    """One heat-content comparison for every pair of adjacent blocks."""
+def _dc_bypass(links, i, j, ext_arr):
+    """Exact DC Schur-complement parallel bypass factor kappa = C_DC(i, j) / Q_ij.
+
+    Eliminating all other blocks C in the connected component of {i, j} from
+    the quotient Laplacian L_Q gives the exact effective conductance
+    C_DC(i, j) = Q_ij + Q_{i,C} L_{CC}^(-1) Q_{C,j}. Disconnected components
+    never couple, and L_{CC} is strictly positive definite on the connected
+    component of {i, j}.
+    """
+    c_dir = links[i].get(j, 0.0)
+    if c_dir <= 0.0:
+        return 1.0
+    # Collect the connected component of {i, j} so disconnected regions stay isolated.
+    seen = {i, j}
+    stack = [i, j]
+    while stack:
+        u = stack.pop()
+        for nb, val in links[u].items():
+            if val > 0.0 and nb not in seen:
+                seen.add(nb)
+                stack.append(nb)
+    seen.discard(i)
+    seen.discard(j)
+    if not seen:
+        return 1.0
+    other = sorted(seen)
+    m = len(other)
+    pos = {u: idx for idx, u in enumerate(other)}
+    l_cc = np.zeros((m, m), dtype=np.float64)
+    q_ci = np.zeros(m, dtype=np.float64)
+    q_cj = np.zeros(m, dtype=np.float64)
+    for idx, u in enumerate(other):
+        l_cc[idx, idx] = ext_arr[u]
+        for nb, val in links[u].items():
+            if val <= 0.0:
+                continue
+            if nb == i:
+                q_ci[idx] = val
+            elif nb == j:
+                q_cj[idx] = val
+            elif nb in pos:
+                l_cc[idx, pos[nb]] = -val
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", _LinAlgWarning)
+            sol = _solve_spd(l_cc, q_cj, assume_a="pos", check_finite=False)
+    except np.linalg.LinAlgError:
+        sol = np.linalg.lstsq(l_cc, q_cj, rcond=None)[0]
+    bypass = float(q_ci @ sol)
+    return 1.0 + max(0.0, bypass) / c_dir
+
+
+def _merge_base(w, energy, variation, left, right, background, a, b, log_clock):
+    """Induced heat-content geometry and base support for one adjacent pair."""
     rows = np.concatenate((left, right))
     n = len(left)
     volume = np.asarray(w[rows][:, rows].sum(axis=1)).ravel()
+    e_sub = energy[rows][:, rows]
+    area = variation[rows][:, rows]
+    cut = area[:n, n:].sum()
     va, vb = volume[:n].sum(), volume[n:].sum()
     mass = va * vb / (va + vb)
     current = volume.copy()
     current[:n] /= va
     current[n:] /= -vb
-    voltage, residual, scale = _voltage(energy[rows][:, rows], current, n)
-    log_support = background.overlap(a, b, residual)
-    area = variation[rows][:, rows]
-    cut = area[:n, n:].sum()
+    voltage, residual, scale = _voltage(e_sub, current, n)
+    ov_terms = background._overlap_terms(a, b)
+    log_support = background._eval_overlap(ov_terms, residual)
     perimeter = _interface(area, voltage, current, volume, mass, 1.0 + residual, cut)
     # R = (1 + residual) / scale. Work in log units, even when the
     # reciprocal of the boundary's conductance would be enormous.
     log_time = math.log1p(residual) - math.log(scale) + log_clock
-    lhs = log_time + 2.0 * math.log(perimeter) + log_support
-    rhs = math.log(mass / 3.0)
-    return lhs >= rhs, 0.0 if lhs == rhs else lhs - rhs
+    base = log_time + 2.0 * math.log(perimeter) - math.log(mass / 3.0)
+    return base, residual, ov_terms, log_support
 
 
 def _frontier(links, volume):
@@ -667,36 +721,59 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock):
         return z, 0, []  # no adjacent pair anywhere in the graph
     parts, background = _background(x, eigenvalues, z, owner, quotient, volume)
     log_clock = math.log(clock)
+    ext_arr = np.array([sum(row.values()) for row in links], dtype=np.float64)
     generation = list(range(k))
     node = list(range(k))
     merges = []
-    accepted = set()
+    base_cache = {}
     comparisons = 0
     while True:
         for i, j in _frontier(links, volume):
             identity = (generation[i], generation[j])
-            if identity in accepted:
+            if identity not in base_cache:
+                comparisons += 1
+                base_cache[identity] = _merge_base(
+                    w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock
+                )
+            base, residual, ov_terms, log_support = base_cache[identity]
+            c_dir = links[i].get(j, 0.0)
+            ai = ext_arr[i] - c_dir
+            aj = ext_arr[j] - c_dir
+            if ai <= 0.0 or aj <= 0.0:
+                margin = base + log_support
+                if margin >= 0.0:
+                    break
                 continue
-            comparisons += 1
-            merged, margin = _merge(w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock)
-            if merged:
+            # Exact Rayleigh upper bound: short-circuiting all intermediate
+            # nodes with zero capacitance bounds kappa <= 1 + a_i*a_j/((a_i+a_j)*c_dir).
+            # Since _eval_overlap is monotone non-decreasing in residual, pairs
+            # below zero at kappa_max cannot merge and skip the Schur solve.
+            k_max = 1.0 + (ai * aj) / ((ai + aj) * c_dir)
+            if base + background._eval_overlap(ov_terms, k_max * residual) + math.log(k_max) < 0.0:
+                continue
+            kappa = _dc_bypass(links, i, j, ext_arr)
+            if kappa > 1.0:
+                log_support = background._eval_overlap(ov_terms, kappa * residual)
+            margin = base + log_support + math.log(kappa)
+            if margin >= 0.0:
                 break
-            accepted.add(identity)
         else:
             break
 
-        # The score depends only on the two blocks, their induced edges and
-        # frozen population moments. Other pairs' cached decisions stay valid.
-        merges.append((node[i], node[j], margin))
+        # Induced pair geometry depends only on the two blocks and frozen
+        # moments; only the quotient bypass factor kappa updates on merge.
+        merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
         node[i] = k + len(merges) - 1
-        generation[i] = k + comparisons
+        generation[i] = k + len(merges)
         group[i] = np.concatenate((group[i], group[j]))
         group[j] = None
         parts[i] = parts[i].join(parts[j])
         parts[j] = None
         volume[i] += volume[j]
-        del links[i][j]
+        c_ij = links[i].pop(j)
         del links[j][i]
+        ext_arr[i] += ext_arr[j] - 2.0 * c_ij
+        ext_arr[j] = 0.0
         for t, weight in links[j].items():
             del links[t][j]
             links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
