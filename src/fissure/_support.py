@@ -140,14 +140,25 @@ def _distinct(x, ids):
 
 
 @njit(cache=True, nogil=True)
-def _add(x, ids, means, mass, counts):
-    """Accumulate a packet of atoms in their canonical order."""
+def _add(x, ids, means, mass, spread, counts):
+    """Accumulate atoms in canonical order with exact Chan-Welford within-site spread."""
     for i in range(len(ids)):
         index = ids[i]
         weight = counts[i]
-        mass[index] += weight
-        for j in range(x.shape[1]):
-            means[index, j] += x[i, j] * weight
+        prev = mass[index]
+        total = prev + weight
+        mass[index] = total
+        if prev == 0:
+            for j in range(x.shape[1]):
+                means[index, j] = x[i, j]
+        else:
+            scale = weight / total
+            d2 = 0.0
+            for j in range(x.shape[1]):
+                delta = x[i, j] - means[index, j]
+                means[index, j] += delta * scale
+                d2 += delta * (x[i, j] - means[index, j])
+            spread[index] += weight * d2
 
 
 class Rows:
@@ -419,11 +430,13 @@ def _landmarks(x, starts, atoms, device):
     return np.sort(np.concatenate((pilot, added)))
 
 
-def quadrature(x, device):
+def quadrature(x, device, return_spread=False):
     """All distinct sites, or a packed Voronoi quadrature of their support.
 
     The owner index is always in input order; each site stores its true
     population, not its inclusion probability or its number of neighbours.
+    With return_spread=True, also returns each packed site within-cell
+    mean squared radius E[||X - mu_i||^2 | S_i] (None when unpacked).
     """
     starts = x.starts
     n, d = x.shape
@@ -432,16 +445,19 @@ def quadrature(x, device):
         owner = np.empty(n, dtype=INDEX_TYPE)
         if starts is None:
             owner[x.order] = np.arange(n, dtype=INDEX_TYPE)
-            return x[:], owner, np.ones(n, np.int64)
-        masses = np.diff(np.r_[starts, n]).astype(np.int64)
-        owner[x.order] = np.repeat(np.arange(atoms, dtype=INDEX_TYPE), masses)
-        return x[starts], owner, masses
+            sites_u, masses_u = x[:], np.ones(n, np.int64)
+        else:
+            masses_u = np.diff(np.r_[starts, n]).astype(np.int64)
+            owner[x.order] = np.repeat(np.arange(atoms, dtype=INDEX_TYPE), masses_u)
+            sites_u = x[starts]
+        return (sites_u, owner, masses_u, None) if return_spread else (sites_u, owner, masses_u)
 
     ranks = _landmarks(x, starts, atoms, device)
     sites = x[ranks if starts is None else starts[ranks]]
     owner = np.empty(n, dtype=INDEX_TYPE)
     masses = np.zeros(CAPACITY, dtype=np.int64)
-    sums = np.zeros((CAPACITY, d))
+    means = np.zeros((CAPACITY, d))
+    spread = np.zeros(CAPACITY)
     nearest = voronoi(sites, device)
     for slot in tiles(atoms, d):
         if starts is None:
@@ -455,11 +471,13 @@ def quadrature(x, device):
             counts = np.diff(np.r_[rows, end]).astype(np.int64)
             target = slice(rows[0], end)
         ids = nearest(points)
-        _add(points, ids, sums, masses, counts)
+        _add(points, ids, means, masses, spread, counts)
         owner[x.order[target]] = ids if starts is None else np.repeat(ids, counts)
-    means = sums / masses[:, None]
+    spread /= masses
     order = canonical_row_order(means)
     rank = np.argsort(order).astype(INDEX_TYPE)
     for slot in tiles(n, 1):
         owner[slot] = rank[owner[slot]]
+    if return_spread:
+        return means[order], owner, masses[order], spread[order]
     return means[order], owner, masses[order]

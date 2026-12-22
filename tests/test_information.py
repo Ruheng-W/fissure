@@ -75,8 +75,10 @@ def test_centered_search_operator_agrees_with_dense_projection(monkeypatch):
     relaxed = (1.0 - r * np.log(2.0)) * fisher
     dense = proj @ (laplacian - relaxed / address) @ proj + 2.0 * np.outer(root, root)
     solve = proposal.eigsh
+    call_count = [0]
 
     def verify(op, **kwargs):
+        call_count[0] += 1
         basis = np.eye(len(root))
         actual = np.column_stack([op @ col for col in basis])
         np.testing.assert_allclose(actual, dense, atol=1e-13)
@@ -85,4 +87,5 @@ def test_centered_search_operator_agrees_with_dense_projection(monkeypatch):
 
     monkeypatch.setattr(proposal, "eigsh", verify)
     left, right = proposal._sweep(sparse.csr_matrix(weight), d, total, proposal._refine_cut)
+    assert call_count[0] >= 1
     np.testing.assert_array_equal(np.sort(np.r_[left, right]), np.arange(len(d)))

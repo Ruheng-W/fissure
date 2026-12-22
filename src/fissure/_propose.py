@@ -285,8 +285,15 @@ def _sweep(a, d, total, split):
         y -= predictor * (predictor @ x)
         return y
 
-    initial = np.arange(len(d), dtype=np.float64)
-    initial -= root * (root @ initial)
+    # Permutation-equivariant starting vector: measured 2-step return probability.
+    # Constant on vertex-transitive graphs (e.g. homogeneous cycles) -> skip refinement.
+    inv_d = 1.0 / d
+    p2 = (a.multiply(a) @ inv_d) * inv_d
+    raw = root * p2
+    initial = raw - root * (root @ raw)
+    raw_norm = float(np.linalg.norm(raw))
+    if raw_norm == 0.0 or float(np.linalg.norm(initial)) <= math.sqrt(np.finfo(np.float64).eps) * raw_norm:
+        return np.empty(0, dtype=np.int64), np.arange(len(d), dtype=np.int64)
     op = LinearOperator(a.shape, matvec=apply, dtype=np.float64)
     _, vectors = eigsh(
         op, k=1, which="SA", v0=initial, tol=np.sqrt(np.finfo(np.float64).eps)
@@ -323,24 +330,46 @@ def _groups(z):
     return np.split(order, np.cumsum(np.bincount(z))[:-1])
 
 
-def propose(w):
+def _state_tiles(w, state):
+    """Optimize the modularity null on each supported connected subgraph.
+
+    The full measure, including contacts *between* states, remains intact
+    for every split refinement, contact comparison and hierarchy operation.
+    """
+    labels = np.empty(len(state), np.int32)
+    offset = 0
+    for rows in _groups(state):
+        subgraph = w[rows][:, rows]
+        _, pieces = sp.csgraph.connected_components(subgraph, directed=False)
+        for part in _groups(pieces):
+            ids = rows[part]
+            if len(ids) == 1:
+                labels[ids] = offset
+                offset += 1
+                continue
+            mesh = subgraph[part][:, part].tocsr()
+            mesh.sort_indices()
+            units = float(1 << np.finfo(np.float64).nmant)
+            mesh.data = np.ceil(mesh.data * (units / mesh.data.sum()))
+            mass = np.asarray(mesh.sum(axis=1)).ravel()
+            local = _tiling(mesh, mass, mass.sum())
+            labels[ids] = local + offset
+            offset += int(local.max()) + 1
+    return labels
+
+
+def propose(w, state=None):
     """Refine connected pieces until no conditional split pays for its cut."""
     degree = np.asarray(w.sum(axis=1)).ravel()
     total = degree.sum()
-    # Represent the modularity problem in integer mass units. Summing and
-    # subtracting binary64 volumes on an almost symmetric graph can give
-    # both directions of a move a positive gain, hence an infinite loop.
-    # Give the measure one unit per last-place increment at its total mass;
-    # round upwards to preserve every edge. Even all possible packed pairs
-    # add < 2**33 units; all volumes stay well within 53 integer bits.
-    # Only this discrete optimizer uses the rounded copy. Compare products
-    # of exact differences: rounding products to nearest is monotone, so
-    # every accepted move strictly increases the same modularity objective.
-    mesh = w.copy()
-    units = float(1 << np.finfo(np.float64).nmant)
-    mesh.data = np.ceil(mesh.data * (units / total))
-    mass = np.asarray(mesh.sum(axis=1)).ravel()
-    pending = list(_groups(_tiling(mesh, mass, mass.sum())))
+    if state is None:
+        mesh = w.copy()
+        units = float(1 << np.finfo(np.float64).nmant)
+        mesh.data = np.ceil(mesh.data * (units / total))
+        mass = np.asarray(mesh.sum(axis=1)).ravel()
+        pending = list(_groups(_tiling(mesh, mass, mass.sum())))
+    else:
+        pending = list(_groups(_state_tiles(w, state)))
     labels = np.empty(len(degree), dtype=np.int32)
     group = 0
     while pending:

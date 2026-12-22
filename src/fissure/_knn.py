@@ -32,7 +32,7 @@ def resolve_device(device: str = "auto") -> str:
 
 
 @njit(cache=True, nogil=True)
-def _shortlist(blocks, nref, query, count, exclude):
+def _shortlist(blocks, spread_blocks, has_spread, nref, query, count, exclude):
     """Rank direct squared distances, keeping one bounded max heap per row.
 
     A column-major tile across reference sites makes the inner update SIMD
@@ -46,7 +46,11 @@ def _shortlist(blocks, nref, query, count, exclude):
     for b in range(len(blocks)):
         offset = b * width
         for row in range(n):
-            buf[:] = 0.0
+            if has_spread:
+                for t in range(width):
+                    buf[t] = spread_blocks[b, t]
+            else:
+                buf[:] = 0.0
             for h in range(d):
                 a = query[row, h]
                 for t in range(width):
@@ -81,7 +85,7 @@ def _shortlist(blocks, nref, query, count, exclude):
     return out
 
 
-def _cpu_candidates(ref, query, count, exclude):
+def _cpu_candidates(ref, query, count, exclude, ref_spread=None):
     # Cache tiling only: one KB per feature, 64 queries sharing each tile.
     # This honours NUMBA_NUM_THREADS without enabling a non-reentrant
     # parallel runtime or modifying the caller's BLAS thread settings.
@@ -93,10 +97,16 @@ def _cpu_candidates(ref, query, count, exclude):
     blocks[:block_count] = ref[:stop].reshape(block_count, width, -1).transpose(0, 2, 1)
     if remainder:
         blocks[-1, :, :remainder] = ref[stop:].T
+    has_spread = ref_spread is not None
+    spread_blocks = np.zeros((block_count + bool(remainder), width))
+    if has_spread:
+        spread_blocks[:block_count] = ref_spread[:stop].reshape(block_count, width)
+        if remainder:
+            spread_blocks[-1, :remainder] = ref_spread[stop:]
 
     def batch(lo):
         part = query[lo:lo + rows]
-        return _shortlist(blocks, len(ref), part, count, exclude[lo:lo + rows])
+        return _shortlist(blocks, spread_blocks, has_spread, len(ref), part, count, exclude[lo:lo + rows])
 
     # Bound queued jobs as well as working storage for long query streams.
     workers = min(get_num_threads(), (len(query) + rows - 1) // rows)
@@ -110,13 +120,14 @@ def _cpu_candidates(ref, query, count, exclude):
 
 
 @njit(cache=True, nogil=True)
-def _direct(ref, query, ids):
+def _direct(ref, query, ids, ref_spread, query_spread, has_spread):
     """Recompute the shortlisted distances without a difference of large norms."""
     dist2 = np.empty(ids.shape, np.float64)
     for i in range(len(query)):
+        qi = query_spread[i] if has_spread else 0.0
         for t in range(ids.shape[1]):
             j = ids[i, t]
-            s = 0.0
+            s = qi + ref_spread[j] if has_spread else 0.0
             for k in range(ref.shape[1]):
                 dx = ref[j, k] - query[i, k]
                 s += dx * dx
@@ -124,12 +135,14 @@ def _direct(ref, query, ids):
     return dist2
 
 
-def _cuda_candidates(ref, query, count, exclude_self):
+def _cuda_candidates(ref, query, count, exclude_self, ref_spread=None):
     import torch
 
     # |x|^2 is constant within a query row. Subtracting large norms this
     # way is only used to form a shortlist, never for the reported radii.
     norm = np.einsum("ij,ij->i", ref, ref)
+    if ref_spread is not None:
+        norm = norm + ref_spread
     rows = max(1, _TILE_BYTES // (8 * (len(ref) + 3 * count)))
     x = torch.as_tensor(ref, device="cuda")
     bias = torch.as_tensor(norm, device="cuda")[None, :]
@@ -207,14 +220,24 @@ def _gather(ids, d2, order):
     return answer, dist
 
 
-def _ordered(ref, query, ids):
-    d2 = _direct(ref, query, ids)
+def _ordered(ref, query, ids, ref_spread=None, query_spread=None):
+    has_spread = ref_spread is not None
+    empty = np.empty(0, np.float64)
+    d2 = _direct(
+        ref,
+        query,
+        ids,
+        ref_spread if has_spread else empty,
+        query_spread if has_spread else empty,
+        has_spread,
+    )
     return _gather(ids, d2, np.argsort(d2, axis=1))
 
 
-def _rank(ref, query, k, device, exclude_self):
+def _rank(ref, query, k, device, exclude_self, spread=None):
     ref = np.ascontiguousarray(ref, dtype=np.float64)
     query = np.ascontiguousarray(query, dtype=np.float64)
+    ref_spread = None if spread is None else np.ascontiguousarray(spread, dtype=np.float64)
     available = len(ref) - int(exclude_self)
     if not 1 <= k <= available:
         raise ValueError(f"Expected 1 to {available} neighbours, got {k}.")
@@ -222,9 +245,10 @@ def _rank(ref, query, k, device, exclude_self):
     dist = np.empty((len(query), k), dtype=np.float64)
     if device == "cpu":
         omit = np.arange(len(query)) if exclude_self else np.full(len(query), -1)
-        for start, part, ids in _cpu_candidates(ref, query, k, omit):
+        for start, part, ids in _cpu_candidates(ref, query, k, omit, ref_spread=ref_spread):
             rows = slice(start, start + len(part))
-            idx[rows], dist[rows] = _ordered(ref, part, ids)
+            q_sp = None if ref_spread is None else ref_spread[rows]
+            idx[rows], dist[rows] = _ordered(ref, part, ids, ref_spread, q_sp)
         np.sqrt(dist, out=dist)
         return idx, dist
 
@@ -235,17 +259,19 @@ def _rank(ref, query, k, device, exclude_self):
     # resolves ties by ID without an O(n log n) full-row sort).
     gamma = (ref.shape[1] + 4) * np.finfo(np.float64).eps
     extra = min(k + 1, available)
-    for start, block, ids in _cuda_candidates(ref, query, extra, exclude_self):
-        ii, dd = _ordered(ref, block, ids)
+    for start, block, ids in _cuda_candidates(ref, query, extra, exclude_self, ref_spread=ref_spread):
+        target = slice(start, start + len(block))
+        q_sp = None if ref_spread is None else ref_spread[target]
+        ii, dd = _ordered(ref, block, ids, ref_spread, q_sp)
         if extra > k:
             bound = 2.0 * np.linalg.norm(block, axis=1) + np.sqrt(dd[:, -1])
             uncertain = np.flatnonzero(dd[:, -1] - dd[:, -2] <= 4 * gamma * bound**2)
             if len(uncertain):
                 omit = start + uncertain if exclude_self else np.full(len(uncertain), -1)
-                for lo, part, exact in _cpu_candidates(ref, block[uncertain], k, omit):
+                for lo, part, exact in _cpu_candidates(ref, block[uncertain], k, omit, ref_spread=ref_spread):
                     rows = uncertain[lo:lo + len(part)]
-                    ii[rows, :k], dd[rows, :k] = _ordered(ref, part, exact)
-        target = slice(start, start + len(block))
+                    q_u = None if q_sp is None else q_sp[rows]
+                    ii[rows, :k], dd[rows, :k] = _ordered(ref, part, exact, ref_spread, q_u)
         idx[target] = ii[:, :k]
         dist[target] = np.sqrt(dd[:, :k])
     return idx, dist
@@ -339,6 +365,6 @@ def query_knn(X_ref, X_query, k: int, device: str = "auto"):
     return _rank(X_ref, X_query, k, resolve_device(device), False)
 
 
-def compute_knn(X, k: int, device: str = "auto"):
+def compute_knn(X, k: int, device: str = "auto", spread=None):
     """Leave the query itself out, not other rows with identical coordinates."""
-    return _rank(X, X, k, resolve_device(device), True)
+    return _rank(X, X, k, resolve_device(device), True, spread=spread)

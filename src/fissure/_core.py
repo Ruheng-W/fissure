@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import deque
 import heapq
 import math
-import warnings
+from multiprocessing.shared_memory import SharedMemory
 import operator
+import os
+import pickle
+import selectors
+import socket
+import struct
+import subprocess
+import sys
+import threading
 from typing import Optional, Tuple
+import warnings
 
 import numpy as np
-from numba import njit
+from numba import get_num_threads, njit, set_num_threads
 from scipy import sparse
 
-from ._graph import graph, shell
-from ._support import Rows, _read, quadrature, tiles
-from ._knn import query_knn, resolve_device
+from ._graph import _build_graph, _contacts, graph, shell
+from ._knn import CAPACITY, query_knn, resolve_device
 from ._propose import contract, propose
 from ._stats import coarsen
+from ._support import Rows, _QR_TILE, _read, quadrature, tiles
 
 
 def _contact_order(w, z):
@@ -468,6 +479,444 @@ def _compose_components(children, origin, unit, mean):
     )
 
 
+_POOL_LOCK = threading.Lock()
+_POOL_CLIENT = None
+_FRAME_HDR = struct.Struct("!Q")
+_BLAS_THREAD_VARS = (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _send_frame(sock: socket.socket, data: bytes) -> None:
+    sock.sendall(_FRAME_HDR.pack(len(data)))
+    if data:
+        sock.sendall(data)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        chunk = sock.recv_into(view[got:], n - got)
+        if chunk == 0:
+            return None
+        got += chunk
+    return bytes(buf)
+
+
+def _recv_frame(sock: socket.socket) -> Optional[bytes]:
+    hdr = _recv_exact(sock, _FRAME_HDR.size)
+    if hdr is None:
+        return None
+    (length,) = _FRAME_HDR.unpack(hdr)
+    if length == 0:
+        return b""
+    return _recv_exact(sock, length)
+
+
+def _cc_worker_loop(sock: socket.socket, numba_threads: int) -> None:
+    set_num_threads(max(1, min(numba_threads, get_num_threads())))
+    dispatch = {
+        "cpu": _fit_cc_cpu_worker,
+        "knn": _fit_cc_from_knn_worker,
+    }
+    try:
+        while True:
+            raw = _recv_frame(sock)
+            if raw is None:
+                break
+            task_id, fn_key, payload = pickle.loads(raw)
+            try:
+                res = dispatch[fn_key](payload)
+                _send_frame(sock, pickle.dumps((task_id, True, res), protocol=pickle.HIGHEST_PROTOCOL))
+            except BaseException as exc:
+                _send_frame(sock, pickle.dumps((task_id, False, exc), protocol=pickle.HIGHEST_PROTOCOL))
+    finally:
+        sock.close()
+
+
+def _pool_server_main(fd: int) -> None:
+    """Clean, CUDA-free, single-threaded fork helper for parallel component fits.
+
+    Launched once via subprocess.Popen so it never re-imports __main__, never
+    inherits a CUDA context or OpenBLAS thread pool, and safely os.fork()s
+    copy-on-write workers connected directly to the parent via SCM_RIGHTS.
+    """
+    parent = socket.socket(fileno=fd)
+    # Load cached Numba native code once before forking so all workers share it COW.
+    # 260 rows crosses uint8->uint16 order dtype and exercises propose + coarsen + float32/64.
+    _warm_t = np.linspace(0.0, 1.0, 260, dtype=np.float32)
+    _warm_x = np.column_stack((_warm_t, np.sin(np.float32(6.0) * _warm_t)))
+    Fissure(device="cpu")._fit_impl(_warm_x, _allow_parallel=False)
+    del _warm_t, _warm_x
+    try:
+        while True:
+            raw = _recv_frame(parent)
+            if raw is None:
+                break
+            cmd = pickle.loads(raw)
+            if cmd[0] != "open":
+                break
+            _, workers, threads_per_worker = cmd
+            pids = []
+            w_socks = []
+            for _ in range(workers):
+                ps, cs = socket.socketpair()
+                pid = os.fork()
+                if pid == 0:
+                    parent.close()
+                    ps.close()
+                    for prev in w_socks:
+                        prev.close()
+                    try:
+                        _cc_worker_loop(cs, threads_per_worker)
+                    finally:
+                        os._exit(0)
+                cs.close()
+                pids.append(pid)
+                w_socks.append(ps)
+            try:
+                socket.send_fds(parent, [b"O"], [ws.fileno() for ws in w_socks])
+            finally:
+                for ws in w_socks:
+                    ws.close()
+            for pid in pids:
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+            try:
+                _send_frame(parent, b"CLOSED")
+            except OSError:
+                break
+    finally:
+        parent.close()
+
+
+_POOL_HANDSHAKE_TIMEOUT = 15.0
+
+
+class _CCPoolClient:
+    """Lazy, thread-safe client to a clean CUDA-free POSIX fork helper."""
+
+    def __init__(self) -> None:
+        self._proc = None
+        self._sock = None
+        self._pid = os.getpid()
+
+    def _ensure_started(self) -> socket.socket:
+        if self._sock is not None and self._proc is not None and self._proc.poll() is None and self._pid == os.getpid():
+            return self._sock
+        self.close()
+        ps, cs = socket.socketpair()
+        pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = os.environ.copy()
+        for k in _BLAS_THREAD_VARS:
+            env[k] = "1"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        cur_pp = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{cur_pp}" if cur_pp else pkg_root
+        boot = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from fissure._core import _pool_server_main; "
+            "_pool_server_main(int(sys.argv[2]))"
+        )
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", boot, pkg_root, str(cs.fileno())],
+                env=env,
+                pass_fds=(cs.fileno(),),
+                close_fds=True,
+            )
+        except BaseException:
+            ps.close()
+            cs.close()
+            raise
+        cs.close()
+        self._proc = proc
+        self._sock = ps
+        self._pid = os.getpid()
+        return ps
+
+    def close(self, *, force: bool = False) -> None:
+        sock, proc = self._sock, self._proc
+        self._sock = None
+        self._proc = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if force:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+            else:
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def _shutdown_pool_client() -> None:
+    global _POOL_CLIENT
+    client = _POOL_CLIENT
+    _POOL_CLIENT = None
+    if client is not None:
+        client.close()
+
+
+atexit.register(_shutdown_pool_client)
+
+
+def _acquire_pool_client() -> Optional[_CCPoolClient]:
+    global _POOL_CLIENT
+    if (
+        getattr(sys, "frozen", False)
+        or not sys.executable
+        or os.name != "posix"
+        or sys.platform == "win32"
+        or not (hasattr(os, "fork") and hasattr(socket, "socketpair") and hasattr(socket, "send_fds"))
+    ):
+        return None
+    if _POOL_CLIENT is None:
+        _POOL_CLIENT = _CCPoolClient()
+    return _POOL_CLIENT
+
+
+def _pack_shm(arrays):
+    """Pack contiguous numpy arrays into one 64-byte-aligned SharedMemory block."""
+    contiguous = [np.ascontiguousarray(a) for a in arrays]
+    specs = []
+    offset = 0
+    for a in contiguous:
+        offset = (offset + 63) & ~63
+        specs.append((offset, a.nbytes, a.shape, a.dtype.str))
+        offset += a.nbytes
+    shm = SharedMemory(create=True, size=max(1, offset))
+    try:
+        buf = shm.buf
+        for a, (off, nb, shape, dt) in zip(contiguous, specs):
+            if nb:
+                view = np.ndarray(shape, dtype=np.dtype(dt), buffer=buf[off : off + nb])
+                view[:] = a
+    except BaseException:
+        shm.close()
+        shm.unlink()
+        raise
+    return shm, specs
+
+
+def _unpack_shm(shm_name: str, specs):
+    if sys.version_info >= (3, 13):
+        shm = SharedMemory(name=shm_name, create=False, track=False)
+    else:
+        shm = SharedMemory(name=shm_name, create=False)
+        from multiprocessing import resource_tracker
+
+        resource_tracker.unregister(shm._name, "shared_memory")
+    buf = shm.buf
+    arrays = [
+        np.ndarray(shape, dtype=np.dtype(dt), buffer=buf[off : off + nb])
+        for off, nb, shape, dt in specs
+    ]
+    return shm, arrays
+
+
+def _close_shm(shm: Optional[SharedMemory]) -> None:
+    if shm is None:
+        return
+    try:
+        shm.close()
+    finally:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _fit_cc_cpu_worker(payload):
+    mode = payload[0]
+    shm = None
+    try:
+        if mode == "shm":
+            _, shm_name, specs = payload
+            shm, arrays = _unpack_shm(shm_name, specs)
+            sub = arrays[0]
+        else:
+            _, sub = payload
+        return Fissure(device="cpu")._fit_impl(sub, _allow_parallel=False)
+    finally:
+        if shm is not None:
+            shm.close()
+
+
+def _fit_cc_from_knn_worker(payload):
+    """Finish a single component on CPU from precomputed CUDA quadrature & k-NN."""
+    mode, meta = payload[0], payload[1]
+    origin, unit, mean, axes, shape, has_starts, has_spread = meta
+    shm = None
+    try:
+        if mode == "shm":
+            _, _, shm_name, specs, raw_sparse = payload
+            shm, arrays = _unpack_shm(shm_name, specs)
+            pos = 0
+            if raw_sparse is None:
+                sub = arrays[pos]
+                pos += 1
+            else:
+                sub = raw_sparse
+            order = arrays[pos]
+            pos += 1
+            starts = arrays[pos] if has_starts else None
+            if has_starts:
+                pos += 1
+            spread = arrays[pos] if has_spread else None
+            if has_spread:
+                pos += 1
+            (
+                sites,
+                count,
+                owner,
+                eigenvalues,
+                idx_knn,
+                dist_knn,
+                width_knn,
+                pop_knn,
+                inv_knn,
+                state_knn,
+                frozen_knn,
+            ) = arrays[pos : pos + 11]
+        else:
+            (
+                _,
+                _,
+                sub,
+                order,
+                starts,
+                spread,
+                sites,
+                count,
+                owner,
+                eigenvalues,
+                idx_knn,
+                dist_knn,
+                width_knn,
+                pop_knn,
+                inv_knn,
+                state_knn,
+                frozen_knn,
+            ) = payload
+
+        w, energy, variation, _, clock, state = _build_graph(
+            sites,
+            count,
+            idx_knn,
+            dist_knn,
+            width_knn,
+            pop_knn,
+            inv_knn,
+            state_knn,
+            frozen_knn,
+            return_state=True,
+        )
+        n_cc_sub, _ = sparse.csgraph.connected_components(w, directed=False)
+        if n_cc_sub > 1:
+            return None
+
+        x = object.__new__(Rows)
+        x.raw = sub
+        x.axes = axes
+        x.shape = shape
+        x.origin = origin
+        x.unit = unit
+        x.mean = mean
+        x.order = order
+        x.starts = starts
+
+        z_cand = propose(w, state)
+        candidates = int(z_cand.max()) + 1
+        z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state)
+        z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
+        cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(
+            z_cand, merges, sites, count
+        )
+        leaf_centres_raw = (leaf_centres_norm + mean) * unit + origin
+        cand_centres_raw = (
+            (cand_centres_norm + mean) * unit + origin
+            if cand_centres_norm is not None
+            else leaf_centres_raw
+        )
+        return (
+            z,
+            tree,
+            leaf_mass,
+            leaf_centres_raw,
+            join_scores,
+            cand_ref,
+            cand_joins,
+            cand_margins,
+            cand_centres_raw,
+            comparisons,
+            candidates,
+        )
+    finally:
+        if shm is not None:
+            shm.close()
+
+
+def _assemble_child_from_sites(
+    device_spec, dev, n_obs_c, sites, count, rho, tau, width, origin, unit, mean, site_res
+):
+    (
+        z,
+        tree,
+        leaf_mass,
+        leaf_centres_raw,
+        join_scores,
+        cand_ref,
+        cand_joins,
+        cand_margins,
+        cand_centres_raw,
+        comparisons,
+        candidates,
+    ) = site_res
+    child = Fissure(device=device_spec)
+    child.n_clusters_ = int(z.max()) + 1
+    child.linkage_ = tree
+    child.stats_ = {
+        "K": child.n_clusters_,
+        "n_observations": n_obs_c,
+        "n_graph_sites": len(sites),
+        "n_candidates": candidates,
+        "n_merges_tested": comparisons,
+        "n_certified_splits": child.n_clusters_ - 1,
+    }
+    child._origin_, child._scale_, child._mean_ = origin, unit, mean
+    child._device_resolved_ = dev
+    child._is_megascale = len(sites) < n_obs_c
+    child._X_ref = sites
+    child._labels_ref, child._counts_ref = z, count
+    child._candidate_labels_ref, child._candidate_joins = cand_ref, cand_joins
+    child._cand_margins_ = cand_margins
+    child._rho_ref, child._tau2_ref = rho, tau
+    child._k_ref = width
+    child._leaf_mass_ = leaf_mass
+    child._leaf_centres_raw_ = leaf_centres_raw
+    child._cand_centres_raw_ = cand_centres_raw
+    child._join_scores_ = join_scores
+    return child
+
+
 class Fissure:
     """Infer connected populations and a hierarchy without a resolution knob.
 
@@ -511,6 +960,9 @@ class Fissure:
 
     def fit(self, X: np.ndarray) -> "Fissure":
         """Fit on a finite, non-empty observations-by-features matrix."""
+        return self._fit_impl(X, _allow_parallel=True)
+
+    def _fit_impl(self, X: np.ndarray, *, _allow_parallel: bool = True) -> "Fissure":
         array = X.tocsr() if sparse.issparse(X) else np.asarray(X)
         if array.ndim != 2 or array.shape[0] == 0:
             raise ValueError(f"X must be a non-empty 2D array, got shape {array.shape}.")
@@ -559,7 +1011,7 @@ class Fissure:
 
         dev = resolve_device(self.device)
         x = Rows(array)
-        sites, owner, count = quadrature(x, dev)
+        sites, owner, count, spread = quadrature(x, dev, return_spread=True)
         origin, unit, mean = x.origin, x.unit, x.mean
         n_obs = len(owner)
 
@@ -577,7 +1029,7 @@ class Fissure:
             join_scores = np.empty(0, dtype=np.float64)
         else:
             eigenvalues = x.span()
-            w, energy, variation, dist, clock = graph(sites, count, dev, len(eigenvalues))
+            w, energy, variation, dist, clock, state = graph(sites, count, dev, len(eigenvalues), return_state=True, spread=spread)
             width = dist.shape[1]
             rho, tau = shell(dist)
             n_cc, cc_ids = sparse.csgraph.connected_components(w, directed=False)
@@ -590,16 +1042,16 @@ class Fissure:
                 obs_cc = np.empty(n_obs, dtype=np.int32)
                 for slot in tiles(n_obs, 1):
                     obs_cc[slot] = cc_canon[owner[slot]]
-                del x, w, energy, variation, dist
+                del x, w, energy, variation, dist, state
 
-                children = []
-                child_idx = []
-                for c in range(n_cc):
-                    idx = np.flatnonzero(obs_cc == c)
-                    child = Fissure(device=self.device).fit(array[idx])
-                    children.append(child)
-                    child_idx.append(idx)
+                cc_order = np.argsort(obs_cc, kind="stable")
+                cc_counts = np.bincount(obs_cc, minlength=n_cc)
+                child_idx = np.split(cc_order, np.cumsum(cc_counts)[:-1])
                 del obs_cc
+
+                children, child_owners = self._fit_components(
+                    array, child_idx, dev, _allow_parallel
+                )
 
                 (
                     leaf_maps,
@@ -621,13 +1073,30 @@ class Fissure:
                     else None
                 )
                 for ci, (child, idx) in enumerate(zip(children, child_idx)):
-                    labels[idx] = leaf_maps[ci][child.labels_]
-                    if candidate_labels is not None:
-                        cl = child._candidate_labels if child._candidate_labels is not None else child.labels_
-                        candidate_labels[idx] = cand_maps[ci][cl]
-                    # Drop redundant O(N) observation arrays on child sub-models.
-                    child.labels_ = None
-                    child._candidate_labels = None
+                    ow = child_owners[ci]
+                    if ow is not None:
+                        lmap = leaf_maps[ci][child._labels_ref]
+                        labels[idx] = lmap[ow]
+                        if candidate_labels is not None:
+                            ref_c = (
+                                child._candidate_labels_ref
+                                if child._candidate_labels_ref is not None
+                                else child._labels_ref
+                            )
+                            candidate_labels[idx] = cand_maps[ci][ref_c][ow]
+                        child_owners[ci] = None
+                    else:
+                        labels[idx] = leaf_maps[ci][child.labels_]
+                        if candidate_labels is not None:
+                            cl = (
+                                child._candidate_labels
+                                if child._candidate_labels is not None
+                                else child.labels_
+                            )
+                            candidate_labels[idx] = cand_maps[ci][cl]
+                        # Drop redundant O(N) observation arrays on child sub-models.
+                        child.labels_ = None
+                        child._candidate_labels = None
 
                 cand_ref_top = None
                 if candidate_labels is not None:
@@ -669,9 +1138,9 @@ class Fissure:
                 self._join_scores_ = join_scores
                 return self
 
-            z_cand = propose(w)
+            z_cand = propose(w, state)
             candidates = int(z_cand.max()) + 1
-            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock)
+            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state)
             z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
             cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(z_cand, merges, sites, count)
             leaf_centres_raw = (leaf_centres_norm + mean) * unit + origin
@@ -716,6 +1185,347 @@ class Fissure:
         self._cand_centres_raw_ = cand_centres_raw
         self._join_scores_ = join_scores
         return self
+
+    def _fit_components(self, array, child_idx, dev: str, allow_parallel: bool):
+        """Fit disconnected components deterministically, using bounded process parallelism."""
+        n_cc = len(child_idx)
+        children = [None] * n_cc
+        child_owners = [None] * n_cc
+
+        comp_work = [min(len(idx), CAPACITY) for idx in child_idx]
+        total_work = sum(comp_work)
+        max_work = max(comp_work)
+        eff_workers = total_work // max_work
+        parallel_work = total_work - max_work
+        hw_threads = get_num_threads()
+        workers = min(hw_threads, n_cc, eff_workers)
+
+        use_pool = allow_parallel and workers > 1 and parallel_work >= CAPACITY // 16
+        if not use_pool or not _POOL_LOCK.acquire(blocking=False):
+            for c, idx in enumerate(child_idx):
+                children[c] = Fissure(device=self.device)._fit_impl(
+                    array[idx], _allow_parallel=False
+                )
+            return children, child_owners
+
+        client = None
+        sock = None
+        w_socks = []
+        idle = deque()
+        sel = None
+        in_flight = {}
+        pending_shm = None
+        nested_fallback = []
+        batch_open = False
+
+        def _recv_ready():
+            for key, _ in sel.select():
+                ws = key.fileobj
+                sel.unregister(ws)
+                task_id, shm, meta = in_flight.pop(ws)
+                try:
+                    raw = _recv_frame(ws)
+                    if raw is None:
+                        raise RuntimeError("Parallel component worker exited unexpectedly.")
+                    _, ok, res = pickle.loads(raw)
+                finally:
+                    _close_shm(shm)
+                idle.append(ws)
+                if not ok:
+                    raise res
+                if dev == "cpu":
+                    children[task_id] = res
+                else:
+                    if res is None:
+                        nested_fallback.append(task_id)
+                    else:
+                        n_obs_c, sites, owner, count, rho, tau, width, origin, unit, mean = meta
+                        children[task_id] = _assemble_child_from_sites(
+                            self.device,
+                            dev,
+                            n_obs_c,
+                            sites,
+                            count,
+                            rho,
+                            tau,
+                            width,
+                            origin,
+                            unit,
+                            mean,
+                            res,
+                        )
+                        child_owners[task_id] = owner
+
+        try:
+            client = _acquire_pool_client()
+            if client is None:
+                for c, idx in enumerate(child_idx):
+                    children[c] = Fissure(device=self.device)._fit_impl(
+                        array[idx], _allow_parallel=False
+                    )
+                return children, child_owners
+
+            # Longest-processing-time-first schedule; results always land at canonical index c.
+            schedule = sorted(range(n_cc), key=lambda c: (-comp_work[c], -len(child_idx[c]), c))
+            threads_per_worker = max(1, hw_threads // workers)
+            try:
+                sock = client._ensure_started()
+                sock.settimeout(_POOL_HANDSHAKE_TIMEOUT)
+                try:
+                    _send_frame(
+                        sock,
+                        pickle.dumps(("open", workers, threads_per_worker), protocol=pickle.HIGHEST_PROTOCOL),
+                    )
+                    batch_open = True
+                    msg, fds, _, _ = socket.recv_fds(sock, 1, workers)
+                finally:
+                    try:
+                        sock.settimeout(None)
+                    except OSError:
+                        pass
+                if msg != b"O" or len(fds) != workers:
+                    for fd in fds:
+                        os.close(fd)
+                    raise RuntimeError("Failed to establish parallel component worker sockets.")
+                w_socks.extend(socket.socket(fileno=fd) for fd in fds)
+                idle.extend(w_socks)
+            except (OSError, RuntimeError, TimeoutError):
+                for ws in w_socks:
+                    try:
+                        ws.close()
+                    except OSError:
+                        pass
+                w_socks.clear()
+                idle.clear()
+                batch_open = False
+                client.close(force=True)
+                for c, idx in enumerate(child_idx):
+                    children[c] = Fissure(device=self.device)._fit_impl(
+                        array[idx], _allow_parallel=False
+                    )
+                return children, child_owners
+
+            sel = selectors.DefaultSelector()
+
+            def _ensure_workers():
+                return
+
+            for c in schedule:
+                if w_socks:
+                    while not idle:
+                        _recv_ready()
+
+                sub = array[child_idx[c]]
+                if dev == "cpu":
+                    shm = None
+                    if isinstance(sub, np.ndarray) and sub.nbytes >= _QR_TILE:
+                        try:
+                            shm, specs = _pack_shm([sub])
+                            pending_shm = shm
+                            payload = ("shm", shm.name, specs)
+                        except OSError:
+                            shm = None
+                            payload = ("direct", sub)
+                    else:
+                        payload = ("direct", sub)
+                    del sub
+                    _ensure_workers()
+                    ws = idle.popleft()
+                    _send_frame(
+                        ws,
+                        pickle.dumps((c, "cpu", payload), protocol=pickle.HIGHEST_PROTOCOL),
+                    )
+                    in_flight[ws] = (c, shm, None)
+                    pending_shm = None
+                    sel.register(ws, selectors.EVENT_READ)
+                else:
+                    # Parent owns the single CUDA context -> peak VRAM stays bounded to 1 component.
+                    x = Rows(sub)
+                    sites, owner, count, spread_c = quadrature(x, dev, return_spread=True)
+                    origin_c, unit_c, mean_c = x.origin, x.unit, x.mean
+                    n_obs_c = len(owner)
+                    if len(sites) == 1:
+                        del x, sub
+                        children[c] = Fissure(device=self.device)._fit_impl(
+                            array[child_idx[c]], _allow_parallel=False
+                        )
+                        continue
+                    eigenvalues = x.span()
+                    (
+                        idx_knn,
+                        dist_knn,
+                        width_knn,
+                        pop_knn,
+                        inv_knn,
+                        state_knn,
+                        frozen_knn,
+                    ) = _contacts(sites, dev, len(eigenvalues), spread=spread_c)
+                    width_c = frozen_knn.shape[1]
+                    rho_c, tau_c = shell(frozen_knn)
+                    has_starts = x.starts is not None
+                    has_spread = spread_c is not None
+                    worker_meta = (
+                        origin_c,
+                        unit_c,
+                        mean_c,
+                        x.axes,
+                        x.shape,
+                        has_starts,
+                        has_spread,
+                    )
+                    arr_list = [x.order]
+                    if has_starts:
+                        arr_list.append(x.starts)
+                    if has_spread:
+                        arr_list.append(spread_c)
+                    arr_list.extend(
+                        [
+                            sites,
+                            count,
+                            owner,
+                            eigenvalues,
+                            idx_knn,
+                            dist_knn,
+                            width_knn,
+                            pop_knn,
+                            inv_knn,
+                            state_knn,
+                            frozen_knn,
+                        ]
+                    )
+                    total_bytes = sum(a.nbytes for a in arr_list) + (
+                        sub.nbytes if isinstance(sub, np.ndarray) else 0
+                    )
+                    shm = None
+                    if total_bytes >= _QR_TILE:
+                        try:
+                            if isinstance(sub, np.ndarray):
+                                shm, specs = _pack_shm([sub, *arr_list])
+                                pending_shm = shm
+                                payload = ("shm", worker_meta, shm.name, specs, None)
+                            else:
+                                shm, specs = _pack_shm(arr_list)
+                                pending_shm = shm
+                                payload = ("shm", worker_meta, shm.name, specs, sub)
+                        except OSError:
+                            shm = None
+                            payload = (
+                                "direct",
+                                worker_meta,
+                                sub,
+                                x.order,
+                                x.starts,
+                                spread_c,
+                                sites,
+                                count,
+                                owner,
+                                eigenvalues,
+                                idx_knn,
+                                dist_knn,
+                                width_knn,
+                                pop_knn,
+                                inv_knn,
+                                state_knn,
+                                frozen_knn,
+                            )
+                    else:
+                        payload = (
+                            "direct",
+                            worker_meta,
+                            sub,
+                            x.order,
+                            x.starts,
+                            spread_c,
+                            sites,
+                            count,
+                            owner,
+                            eigenvalues,
+                            idx_knn,
+                            dist_knn,
+                            width_knn,
+                            pop_knn,
+                            inv_knn,
+                            state_knn,
+                            frozen_knn,
+                        )
+                    del (
+                        x,
+                        sub,
+                        idx_knn,
+                        dist_knn,
+                        width_knn,
+                        pop_knn,
+                        inv_knn,
+                        state_knn,
+                        frozen_knn,
+                        eigenvalues,
+                    )
+                    _ensure_workers()
+                    ws = idle.popleft()
+                    _send_frame(
+                        ws,
+                        pickle.dumps((c, "knn", payload), protocol=pickle.HIGHEST_PROTOCOL),
+                    )
+                    in_flight[ws] = (
+                        c,
+                        shm,
+                        (
+                            n_obs_c,
+                            sites,
+                            owner,
+                            count,
+                            rho_c,
+                            tau_c,
+                            width_c,
+                            origin_c,
+                            unit_c,
+                            mean_c,
+                        ),
+                    )
+                    pending_shm = None
+                    sel.register(ws, selectors.EVENT_READ)
+
+            while in_flight:
+                _recv_ready()
+
+            _ensure_workers()
+            for ws in w_socks:
+                ws.close()
+            w_socks.clear()
+            ack = _recv_frame(sock)
+            batch_open = False
+            if ack != b"CLOSED":
+                client.close()
+        except BaseException:
+            for ws in w_socks:
+                try:
+                    ws.close()
+                except OSError:
+                    pass
+            w_socks.clear()
+            if batch_open and client is not None:
+                client.close()
+            raise
+        finally:
+            if sel is not None:
+                sel.close()
+            for ws in w_socks:
+                try:
+                    ws.close()
+                except OSError:
+                    pass
+            _close_shm(pending_shm)
+            pending_shm = None
+            for _, shm, _ in in_flight.values():
+                _close_shm(shm)
+            in_flight.clear()
+            _POOL_LOCK.release()
+
+        for c in nested_fallback:
+            children[c] = Fissure(device=self.device)._fit_impl(
+                array[child_idx[c]], _allow_parallel=False
+            )
+        return children, child_owners
 
     def fit_predict(self, X: np.ndarray) -> np.ndarray:
         """Fit and return leaf IDs in the input row order."""

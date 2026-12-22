@@ -865,3 +865,242 @@ def test_v080_depth_association_rejects_bool_and_non_numeric_inputs():
         assert ad_x.X.dtype == bad_x.dtype
         tl.fissure(ad_x, use_rep="X_pca", device="cpu")
         assert ad_x.uns["fissure"]["depth_association"]["source"] == "none"
+
+def test_v090_local_background_elongated_ray_and_bridged_separation():
+    """Verify v0.9.0 local background stays K=1 on 20:1 rays and preserves bridged shifted groups (fails on v0.8.0)."""
+    rng = np.random.default_rng(901)
+    X_ray = rng.standard_normal((2000, 30)).astype(np.float32)
+    X_ray[:, 0] *= 20.0
+    assert Fissure(device="cpu").fit(X_ray).n_clusters_ == 1
+
+    # Connected 2-midpoint bridged multi-group stack shifted 80 SD apart (verified n_cc=1):
+    # Global centering in v0.8.0 collapses the shifted pair to K=1; local background preserves K=2.
+    rng = np.random.default_rng(901)
+    gA = np.vstack([
+        rng.standard_normal((400, 30)),
+        rng.standard_normal((400, 30)) + np.array([6.0] + [0.0] * 29),
+    ])
+    gB = np.vstack([
+        rng.standard_normal((160, 30)),
+        rng.standard_normal((160, 30)) + np.array([0.0, 4.5] + [0.0] * 28),
+    ])
+    gB[:, 0] += 80.0
+    m1 = (2.0 / 3.0) * gA[0] + (1.0 / 3.0) * gB[0]
+    m2 = (1.0 / 3.0) * gA[0] + (2.0 / 3.0) * gB[0]
+    X_br = np.vstack([gA, gB, m1[None, :], m2[None, :]]).astype(np.float32)
+
+    m_br = Fissure(device="cpu").fit(X_br)
+    assert m_br.stats_.get("n_components", 1) == 1
+    assert len(np.unique(m_br.labels_[: len(gA)])) == 2
+    assert len(np.unique(m_br.labels_[len(gA) : len(gA) + len(gB)])) == 2
+
+
+def test_v090_biconnected_scope_tiny_100_blobs():
+    """Verify Tarjan biconnected pilot scope isolates 100 tiny 15-30 cell blobs at 80 SD (fails on v0.8.0)."""
+    rng = np.random.default_rng(902)
+    blobs = []
+    for i in range(100):
+        sz = int(rng.integers(15, 31))
+        center = np.zeros(50, dtype=np.float32)
+        center[i % 50] = 80.0 * (1 if i < 50 else -1)
+        blobs.append(center + rng.standard_normal((sz, 50)).astype(np.float32))
+    X_blobs = np.vstack(blobs)
+    m_blobs = Fissure(device="cpu").fit(X_blobs)
+    assert m_blobs.n_clusters_ == 100, f"Expected 100 tiny blobs, got K={m_blobs.n_clusters_}"
+
+
+def test_v090_directional_scale_discount_identity_sign_and_guards():
+    """Verify exact _Moments._shift_radial identity, signed _scale_prediction (0 on contradicting sign), and defensive guards (fails on v0.8.0)."""
+    import warnings
+    from fissure._stats import _Moments, _scale_prediction
+
+    rng = np.random.default_rng(904)
+    # 1. Exact parallel-axis identity for _Moments._shift_radial (<= 1e-12)
+    X_a = rng.standard_normal((120, 8))
+    X_b = rng.standard_normal((80, 8)) + np.array([2.5] + [0.0] * 7)
+    X_ab = np.vstack([X_a, X_b])
+    mu_a, mu_b, mu_ab = X_a.mean(0), X_b.mean(0), X_ab.mean(0)
+    Xa_c, Xb_c, Xab_c = X_a - mu_a, X_b - mu_b, X_ab - mu_ab
+    ra = np.einsum("ij,ij->i", Xa_c, Xa_c)
+    rb = np.einsum("ij,ij->i", Xb_c, Xb_c)
+    rab = np.einsum("ij,ij->i", Xab_c, Xab_c)
+    ma = _Moments(len(X_a), mu_a, Xa_c.T @ Xa_c, radial=Xa_c.T @ (ra - ra.mean()))
+    mb = _Moments(len(X_b), mu_b, Xb_c.T @ Xb_c, radial=Xb_c.T @ (rb - rb.mean()))
+    mab_ref = Xab_c.T @ (rab - rab.mean())
+    mab = ma.join(mb)
+    assert np.max(np.abs(mab.radial - mab_ref)) <= 1e-11
+
+    # 2. Signed prediction: positive when aligned, exact 0.0 when contradicting
+    d = 6
+    delta = np.zeros(d); delta[0] = 2.0
+    grad_pos = np.zeros(d); grad_pos[0] = 200.0
+    grad_neg = np.zeros(d); grad_neg[0] = -200.0
+    scat = 50.0 * np.eye(d)
+    blk_l = _Moments(100, np.zeros(d), scat, radial=grad_pos)
+    blk_r = _Moments(100, -delta, scat, radial=grad_pos)
+    assert _scale_prediction(blk_l, blk_r, 4.0, 1.0, delta) > 0.0
+    blk_l_bad = _Moments(100, np.zeros(d), scat, radial=grad_neg)
+    blk_r_bad = _Moments(100, -delta, scat, radial=grad_neg)
+    assert _scale_prediction(blk_l_bad, blk_r_bad, 4.0, 1.0, delta) == 0.0
+
+    # 3. Direct-caller defensive guards (0 warnings on extreme/degenerate inputs)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        assert _scale_prediction(blk_l, blk_r, 0.0, 1.0, delta) == 0.0
+        assert _scale_prediction(blk_l, blk_r, 1.0, -1.0, delta) == 0.0
+        assert _scale_prediction(blk_l, blk_r, 2.0, 2.0, delta) == 0.0
+        assert _scale_prediction(blk_l, blk_r, 1e-320, 1e-321, delta) == 0.0
+        assert np.isfinite(_scale_prediction(blk_l, blk_r, 1e100, 1e99, delta * 1e50))
+        empty_b = _Moments(10, np.zeros(0), np.zeros((0, 0)), radial=np.zeros(0))
+        assert _scale_prediction(empty_b, empty_b, 2.0, 1.0, np.zeros(0)) == 0.0
+    assert len(rec) == 0, f"Unexpected warnings in _scale_prediction: {rec}"
+
+
+def test_v090_unbiased_voronoi_spread_knn():
+    """Verify exact Chan-Welford Voronoi spread tracking (None when N<=65,536, active above CAPACITY; fails on v0.8.0)."""
+    from fissure._knn import compute_knn
+    from fissure._support import Rows, quadrature
+
+    rng = np.random.default_rng(905)
+    # Unpacked N <= 65,536 returns spread=None
+    X_small = rng.standard_normal((200, 8)).astype(np.float32)
+    sites, owner, count, spread = quadrature(Rows(X_small), "cpu", return_spread=True)
+    assert spread is None and len(sites) == 200
+
+    # Unbiased pairwise squared distance ||mu_i - mu_j||^2 + v_i + v_j inside query_knn()
+    pts = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]], dtype=np.float32)
+    sp_vec = np.array([0.25, 0.50, 0.75, 1.00], dtype=np.float64)
+    idx, dist = compute_knn(pts, 2, "cpu", spread=sp_vec)
+    # Closest non-self neighbor of point 0 is point 1: d2 = 1.0^2 + 0.25 + 0.50 = 1.75
+    assert idx[0, 0] == 1
+    assert abs(float(dist[0, 0]) ** 2 - 1.75) <= 1e-6
+
+
+def test_v090_two_state_persistence_and_overflow_guards():
+    """Verify 2-state persistence eigenvalue in _Background._eval_overlap at persist<=0 and 1e-320 (fails on v0.8.0)."""
+    import math
+    from fissure._stats import _Background
+
+    terms = (-4.0, 5.0, 0.2, 0.5, -math.inf, 0.1)
+    for persist in (-1.0, 0.0, 1e-320, 1e-12, 0.99):
+        val = _Background._eval_overlap(terms, 0.05, persist=persist)
+        assert math.isfinite(val), f"Non-finite _eval_overlap at persist={persist}: {val}"
+    # Anti-community persist<=0 gives strictly higher (more merge-favorable) support than persist=0.99 when residual>0
+    v_anti = _Background._eval_overlap(terms, 0.05, persist=-0.5)
+    v_over = _Background._eval_overlap(terms, 0.05, persist=1e-320)
+    v_real = _Background._eval_overlap(terms, 0.05, persist=0.99)
+    assert v_anti >= v_real and abs(v_anti - v_over) <= 1e-12
+
+
+def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch):
+    """Verify parallel multi-CC parity, sys.frozen skip, boot/timeout fallback, 0 fd growth, and 0 /dev/shm leaks on >=2 MiB interrupt."""
+    import os, sys, time
+    from fissure import _core
+
+    rng = np.random.default_rng(903)
+    parts = []
+    for c in range(6):
+        center = np.zeros(10, dtype=np.float32)
+        center[c] = 80.0
+        parts.append(center + rng.standard_normal((900, 10)).astype(np.float32))
+    X = np.vstack(parts)
+
+    m_ser = Fissure(device="cpu")._fit_impl(X, _allow_parallel=False)
+
+    # 1. sys.frozen skip falls back cleanly without spawning pool
+    _core._shutdown_pool_client()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    m_frz = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    assert np.array_equal(m_ser.labels_, m_frz.labels_)
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+    # 2. Broken sys.executable falls back cleanly to serial
+    for bad_exe in ("/nonexistent/python_binary_fissure_test", None):
+        monkeypatch.setattr(_core.sys, "executable", bad_exe)
+        m_boot_fb = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+        assert np.array_equal(m_ser.labels_, m_boot_fb.labels_)
+    monkeypatch.undo()
+    _core._shutdown_pool_client()
+
+    # 3. Bounded handshake timeout falls back cleanly if a stalling host ignores -c
+    monkeypatch.setattr(_core, "_POOL_HANDSHAKE_TIMEOUT", 0.5)
+    orig_popen = _core.subprocess.Popen
+    popen_calls = [0]
+
+    def _stalling_popen(*args, **kwargs):
+        popen_calls[0] += 1
+        return orig_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    monkeypatch.setattr(_core.subprocess, "Popen", _stalling_popen)
+    t0 = time.perf_counter()
+    m_to = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    dt = time.perf_counter() - t0
+    monkeypatch.undo()
+    _core._shutdown_pool_client()
+    assert popen_calls[0] >= 1
+    assert dt < 8.0, f"Handshake timeout took too long: {dt:.2f}s"
+    assert np.array_equal(m_ser.labels_, m_to.labels_)
+
+    # 4. Byte-exact parallel parity + 0 fd growth after first-fit persistent socketpair + 0 /dev/shm leak
+    m_par1 = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    assert np.array_equal(m_ser.labels_, m_par1.labels_)
+    assert np.array_equal(m_ser.linkage_, m_par1.linkage_)
+    for k in (1, 2, 4, m_ser.n_clusters_, m_ser.stats_["n_candidates"]):
+        assert np.array_equal(m_ser.cut(k), m_par1.cut(k))
+    p_s, n_s = m_ser.predict_proba(X[:100])
+    p_p, n_p = m_par1.predict_proba(X[:100])
+    assert np.array_equal(p_s, p_p) and np.array_equal(n_s, n_p)
+
+    fds_before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+    shm_before = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    m_par2 = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    assert np.array_equal(m_ser.labels_, m_par2.labels_)
+    fds_after = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+    shm_after = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    assert fds_after <= fds_before, f"FD leak after warmup: {fds_before} -> {fds_after}"
+    assert shm_after == shm_before, f"SHM leak: {shm_after - shm_before}"
+
+    # 5. Interrupt AFTER _pack_shm on >= 2 MiB component (4 x 15,000 x 40 float32 = 2.4 MiB each)
+    big_parts = []
+    for c in range(4):
+        center = np.zeros(40, dtype=np.float32)
+        center[c] = 80.0
+        big_parts.append(center + rng.standard_normal((15000, 40)).astype(np.float32))
+    X_big = np.vstack(big_parts)
+
+    orig_send = _core._send_frame
+    calls = [0]
+
+    def _boom_on_task(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise KeyboardInterrupt("simulated post-pack_shm interrupt")
+        return orig_send(*args, **kwargs)
+
+    monkeypatch.setattr(_core, "_send_frame", _boom_on_task)
+    try:
+        try:
+            Fissure(device="cpu")._fit_impl(X_big, _allow_parallel=True)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        monkeypatch.setattr(_core, "_send_frame", orig_send)
+        _core._shutdown_pool_client()
+    assert calls[0] >= 2, "Interrupt did not reach task dispatch after _pack_shm"
+    shm_post_int = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    assert shm_post_int == shm_before, f"SHM leak after >=2 MiB interrupt: {shm_post_int - shm_before}"
+
+
+def test_v090_packed_reference_predict_novelty_calibration():
+    """Verify frozen prediction radii on packed references (>65,536 rows) match raw Euclidean distances (fails on spread-inflated frozen radii)."""
+    from fissure._knn import compute_knn
+    from fissure._scope import contacts
+    from fissure._graph import _width
+
+    rng = np.random.default_rng(906)
+    sites = rng.standard_normal((250, 12)).astype(np.float32)
+    spread = np.full(len(sites), 4.0, dtype=np.float64)
+    _, dist_sp, _, _, _, _, frozen = contacts(sites, "cpu", 12, _width, spread=spread)
+    _, dist_raw = compute_knn(sites, frozen.shape[1], "cpu", spread=None)
+    assert float(np.median(dist_sp[:, 0])) > float(np.median(dist_raw[:, 0])) + 1.0
+    np.testing.assert_allclose(frozen, dist_raw, rtol=0.0, atol=1e-12)

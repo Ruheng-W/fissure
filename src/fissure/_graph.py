@@ -9,7 +9,7 @@ import numpy as np
 import scipy.sparse as sp
 from numba import get_num_threads, njit
 
-from ._knn import INDEX_TYPE, compute_knn
+from ._scope import contacts, resolution
 
 
 def _width(dist, pilot, dimension):
@@ -32,53 +32,6 @@ def _width(dist, pilot, dimension):
     pilot_mass = 2.0 * math.log(n)
     k = pilot_mass * (n / pilot_mass) ** (inverse / (1.0 + inverse))
     return min(n - 1, k), inverse
-
-
-def _neighbours(x, device, dimension):
-    n = len(x)
-    pilot = min(n - 1, int(math.ceil(2 * math.log(n))))
-    # Overfetch a prefix to avoid a second exhaustive search in most cases.
-    # This is only an allocation estimate: the actual k is always honoured.
-    capacity = min(n - 1, int(math.ceil(pilot * math.sqrt(pilot))))
-    idx, dist = compute_knn(x, capacity, device)
-    width, inverse = _width(dist, pilot, dimension)
-    k = int(math.ceil(width))
-    if k > capacity:
-        idx, dist = compute_knn(x, k, device)
-    return np.ascontiguousarray(idx[:, :k], dtype=INDEX_TYPE), dist[:, :k].copy(), width, inverse
-
-
-def _resolution(x, count, first, radius2, width, inverse):
-    """RMS change of squared distance resolvable by one occupied step.
-
-    Let M be the midpoint of two independent empirical points. Conditional
-    on the nearest displacement delta, the change in squared distance to M
-    is the change in squared radius minus 2 delta' M. Integrate M exactly;
-    its covariance is half the empirical covariance. A power-law ball of
-    dimension d has E[R_min^2] = Gamma(1+2/d) Gamma(n) / Gamma(n+2/d)
-    for n-1 draws. Extrapolate by this factor only on the unobserved share
-    of the support; within the measured ball use the observed step itself.
-    """
-    n = len(x)
-    p = count / count.sum()
-    displacement = x - x[first]
-    norm2 = np.einsum("ij,ij->i", x, x)
-    change = norm2 - norm2[first]
-    # Sum_ij p_i p_j <x_i, delta_j>². Contract the smaller pair of
-    # axes, rather than allocating d-by-d matrices for a short wide table.
-    if x.shape[1] > n:
-        dots = x @ displacement.T
-        cross = p @ ((dots * dots) @ p)
-    else:
-        covariance = (x.T * p) @ x
-        steps = (displacement.T * p) @ displacement
-        cross = np.sum(covariance * steps)
-    spread = p @ (change * change) + 2.0 * cross
-    exponent = 2.0 * inverse
-    gain = math.exp(math.lgamma(n + exponent) - math.lgamma(n) - math.lgamma(1 + exponent))
-    covered = width / (n - 1)
-    observed = p @ (radius2 * radius2)
-    return math.sqrt(covered * observed + (1.0 - covered) * gain * max(0.0, spread))
 
 
 @njit(cache=True, nogil=True)
@@ -152,20 +105,29 @@ def _jumps(x, ip, ids, weights, count):
     return variance, biased / elapsed if elapsed else 1.0
 
 
-def graph(x, count, device, dimension):
-    """Return the reversible contact measure W, energy E, variation T, radii and clock."""
-    idx, dist, width, inverse = _neighbours(x, device, dimension)
+def _contacts(x, device, dimension, spread=None):
+    """Run biconnected pilot scope and k-NN search (GPU-capable stage)."""
+    return contacts(x, device, dimension, _width, spread=spread)
+
+
+def _build_graph(x, count, idx, dist, width, population, inverse, state, frozen, return_state=False):
+    """Assemble reversible contact measure W, energy E, variation T, frozen radii and clock."""
     n, k = idx.shape
+    rows = np.arange(n)
+    sizes = np.ceil(width).astype(np.int64)
     d2 = dist * dist
-    resolution = _resolution(x, count, idx[:, 0], d2[:, 0], width, inverse)
+    cap = resolution(x, count, idx[:, 0], d2[:, 0], width, population, inverse, state)
     excess = d2 - d2[:, :1]
-    scale = np.minimum(np.median(excess, axis=1, keepdims=True), resolution)
-    # The zero-temperature limit keeps all tied minima and nothing else.
+    # Exact median within each sorted prefix, not the padded rectangle.
+    middle = 0.5 * (excess[rows, (sizes - 1) // 2] + excess[rows, sizes // 2])
+    scale = np.minimum(middle, cap)[:, None]
     ratio = np.divide(excess, scale, out=np.where(excess == 0.0, 0.0, np.inf), where=scale > 0)
     kernel = np.exp(-0.5 * ratio)
-    directed = sp.csr_matrix(
-        (_shared(idx, kernel).ravel(), idx.ravel(), np.arange(n + 1) * k), shape=(n, n)
-    )
+    inactive = np.arange(k)[None, :] >= sizes[:, None]
+    kernel[inactive] = 0.0
+    shared = _shared(idx, kernel)
+    shared[inactive] = 0.0
+    directed = sp.csr_matrix((shared.ravel(), idx.ravel(), np.arange(n + 1) * k), shape=(n, n))
     w = directed.maximum(directed.T).tocsr()
     w.eliminate_zeros()
     w.sort_indices()
@@ -179,7 +141,17 @@ def graph(x, count, device, dimension):
     squared = 0.5 * (np.repeat(v, np.diff(w.indptr)) + v[w.indices])
     energy = sp.csr_matrix((w.data / squared, w.indices, w.indptr), shape=w.shape)
     variation = sp.csr_matrix((w.data / np.sqrt(squared), w.indices, w.indptr), shape=w.shape)
-    return w, energy, variation, dist, clock
+    if return_state:
+        return w, energy, variation, frozen, clock, state
+    return w, energy, variation, frozen, clock
+
+
+def graph(x, count, device, dimension, return_state=False, spread=None):
+    """Return the reversible contact measure W, energy E, variation T, frozen radii, clock and pilot state."""
+    idx, dist, width, population, inverse, state, frozen = _contacts(x, device, dimension, spread=spread)
+    return _build_graph(
+        x, count, idx, dist, width, population, inverse, state, frozen, return_state=return_state
+    )
 
 
 def shell(dist):

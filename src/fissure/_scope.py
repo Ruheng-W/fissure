@@ -1,0 +1,205 @@
+"""Estimate contact support without sending pilot mass through a single site.
+
+For vertex i, let m_i be the size of the largest vertex-biconnected
+block containing i in the union of the directed pilot lists. Each pilot
+has length min(m_i - 1, ceil(2 log m_i)), as in a single homogeneous
+support. Adding an edge can only enlarge the maximum block, never shrink
+it. Iterating the population map from the whole table therefore yields
+its greatest fixed point on a finite lattice. An isolated edge counts as
+a block of two. This is a pilot statistic: no contact is subsequently
+removed because its endpoints have different support states.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import scipy.sparse as sp
+from numba import njit
+from scipy.special import gammaln
+
+from ._knn import compute_knn
+
+
+def _pilot(n):
+    return np.minimum(n - 1, np.ceil(2.0 * np.log(n)).astype(np.int64))
+
+
+@njit(cache=True, nogil=True)
+def _blocks(ip, indices):
+    """Nonrecursive depth-first search with a stack of open edges."""
+    n = len(ip) - 1
+    m = len(indices) // 2
+    next_edge = ip[:-1].copy()
+    discovery = np.full(n, -1, np.int64)
+    low = np.empty(n, np.int64)
+    parent = np.full(n, -1, np.int64)
+    left = np.empty(m, np.int64)
+    right = np.empty(m, np.int64)
+    # Block-cut forest: each new block contributes at least one vertex
+    # not in any earlier block. At most one repeated site per tree link.
+    nodes = np.empty(2 * n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    seen = np.full(n, -1, np.int64)
+    written = top = step = block = 0
+    for root in range(n):
+        if discovery[root] >= 0:
+            continue
+        i = root
+        discovery[i] = low[i] = step
+        step += 1
+        while i >= 0:
+            if next_edge[i] < ip[i + 1]:
+                j = indices[next_edge[i]]
+                next_edge[i] += 1
+                if j == parent[i] or discovery[j] >= discovery[i]:
+                    continue
+                left[top], right[top] = i, j
+                top += 1
+                if discovery[j] < 0:
+                    parent[j] = i
+                    i = j
+                    discovery[i] = low[i] = step
+                    step += 1
+                else:
+                    low[i] = min(low[i], discovery[j])
+                continue
+            a = parent[i]
+            if a >= 0:
+                low[a] = min(low[a], low[i])
+                if low[i] >= discovery[a]:
+                    while top:
+                        top -= 1
+                        u, v = left[top], right[top]
+                        for vertex in (u, v):
+                            if seen[vertex] != block:
+                                seen[vertex] = block
+                                nodes[written] = vertex
+                                written += 1
+                        if u == a and v == i:
+                            break
+                    block += 1
+                    start[block] = written
+            i = a
+    return nodes[:written], start[:block + 1]
+
+
+def _population(idx, pilot):
+    n = len(idx)
+    use = np.arange(idx.shape[1])[None, :] < pilot[:, None]
+    ptr = np.r_[0, np.cumsum(pilot)]
+    directed = sp.csr_matrix((np.ones(ptr[-1], np.int8), idx[use], ptr), shape=(n, n))
+    mesh = directed.maximum(directed.T).tocsr()
+    mesh.sort_indices()
+    rows, start = _blocks(mesh.indptr, mesh.indices)
+    sizes = np.diff(start)
+    occurrences = np.repeat(sizes, sizes)
+    population = np.zeros(n, np.int64)
+    np.maximum.at(population, rows, occurrences)
+    # Equal state iff the entire set of maximizing blocks is equal. Two
+    # different blocks can intersect in only one point, so no two rows
+    # can share a state consisting of two or more blocks.
+    apex = occurrences == population[rows]
+    points = rows[apex]
+    choices = np.repeat(np.arange(len(sizes)), sizes)[apex]
+    tied = np.flatnonzero(np.bincount(points, minlength=n) > 1)
+    label = np.zeros(n, np.int64)
+    label[points] = choices
+    label[tied] = len(sizes) + np.arange(len(tied))
+    return population, np.unique(label, return_inverse=True)[1]
+
+
+def _balance(idx, dist, dimension):
+    n = len(idx)
+    count = np.full(n, n, np.int64)
+    pilot = _pilot(count)
+    while True:
+        count, state = _population(idx, pilot)
+        updated = _pilot(count)
+        if np.array_equal(updated, pilot):
+            break
+        pilot = updated
+    # Average log radius ratios within a support state. A zero interior
+    # radius below a positive pilot radius has infinite log ratio; equal
+    # zero radii are tied. A one-neighbor pilot is exhaustive.
+    i = np.arange(n)
+    ambient = 1.0 / dimension
+    mask = np.arange(idx.shape[1])[None, :] < pilot[:, None] - 1
+    outer = dist[i, pilot - 1, None]
+    with np.errstate(divide="ignore", over="ignore"):
+        ratio = np.divide(outer, dist, out=np.ones_like(dist), where=mask & (outer > 0))
+    log_sum = np.log(ratio).sum(axis=1)
+    dilation = np.divide(log_sum, pilot - 1, out=np.full(n, ambient), where=pilot > 1)
+    mean = np.bincount(state, weights=dilation) / np.bincount(state)
+    inverse = np.clip(mean, ambient, 1.0)[state]
+    observed = pilot / (count - 1.0)
+    inverse = observed * ambient + (1.0 - observed) * inverse
+    mass = 2.0 * np.log(count)
+    width = mass * (count / mass) ** (inverse / (1.0 + inverse))
+    return np.minimum(count - 1, width), count, inverse, state
+
+
+def contacts(sites, device, dimension, shell_width, spread=None):
+    """Retrieve exact prefixes for both graph contact and frozen prediction."""
+    n = len(sites)
+    pilot = int(_pilot(n))
+    # Allocation estimate only. A wider supported width is always honored.
+    capacity = min(n - 1, math.ceil(pilot * math.sqrt(pilot)))
+    idx, dist = compute_knn(sites, capacity, device, spread=spread)
+    width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
+    # Query interpolation is a different task. Keep the original pooled
+    # reference width, Euclidean distances and serialization contract exactly
+    # so query distances (measured without within-site spread) match frozen radii.
+    graph_width = math.ceil(width.max())
+    if spread is None:
+        prediction = math.ceil(shell_width(dist, pilot, dimension)[0])
+        needed = max(prediction, graph_width)
+        if needed > capacity:
+            idx, dist = compute_knn(sites, needed, device, spread=None)
+        frozen = dist[:, :prediction].copy()
+    else:
+        if graph_width > capacity:
+            idx, dist = compute_knn(sites, graph_width, device, spread=spread)
+        _, raw_dist = compute_knn(sites, capacity, device, spread=None)
+        prediction = math.ceil(shell_width(raw_dist, pilot, dimension)[0])
+        if prediction > capacity:
+            _, raw_dist = compute_knn(sites, prediction, device, spread=None)
+        frozen = raw_dist[:, :prediction].copy()
+    return (np.ascontiguousarray(idx[:, :graph_width]), dist[:, :graph_width],
+            width, population, inverse, state, frozen)
+
+
+def resolution(sites, count, first, radius2, width, population, inverse, state):
+    """RMS error of one step measured against a midpoint within its state.
+
+    If delta is that step, the squared distance difference is the change
+    of squared radius minus twice the projection of the midpoint on delta.
+    The midpoint covariance is half the empirical covariance. Conditional
+    on a power-law ball the expected first squared radius is the fraction
+    Gamma(1+2/d) Gamma(m) / Gamma(m+2/d) of the population squared radius.
+    The extrapolation only concerns the unobserved part of the support.
+    """
+    caps = np.empty(len(sites))
+    eta = 2.0 * inverse
+    gain = np.exp(gammaln(population + eta) - gammaln(population) - gammaln(1.0 + eta))
+    f = width / (population - 1.0)
+    order = np.argsort(state, kind="stable")
+    for rows in np.split(order, np.cumsum(np.bincount(state))[:-1]):
+        p = count[rows] / count[rows].sum()
+        original = sites[rows]
+        center = p @ original
+        x = original - center
+        other = sites[first[rows]] - center
+        delta = x - other
+        change = np.einsum("ij,ij->i", x + other, delta)
+        unseen = p * (1.0 - f[rows]) * gain[rows]
+        if x.shape[1] <= len(x):
+            covariance = (x.T * p) @ x
+            steps = (delta.T * unseen) @ delta
+            cross = np.sum(covariance * steps)
+        else:
+            dots = x @ delta.T
+            cross = p @ ((dots * dots) @ unseen)
+        direct = (p * f[rows]) @ (radius2[rows] ** 2)
+        caps[rows] = np.sqrt(direct + max(0.0, unseen @ (change ** 2) + 2.0 * cross))
+    return caps

@@ -142,8 +142,9 @@ def plate1(D, SC, BL, out):
     xs = [0.035, 0.035 + w + 0.012, 0.365, 0.365 + w + 0.012]
     axA1, axA2, axB1, axB2 = [fig.add_axes([x, top, w, hT]) for x in xs]
     axC = fig.add_axes([0.795, top + 0.01, 0.162, hT - 0.04])
-    axD = fig.add_axes([0.035, bot, 0.29, hB])
-    axE = fig.add_axes([0.345, bot, 0.29, hB])
+    lift = 0.04                                      # room under D and E for their notes
+    axD = fig.add_axes([0.035, bot + lift, 0.29, hB - lift])
+    axE = fig.add_axes([0.345, bot + lift, 0.29, hB - lift])
     axF1 = fig.add_axes([0.765, bot + 0.2, 0.225, 0.155])
     axF2 = fig.add_axes([0.775, bot + 0.005, 0.205, 0.108])
 
@@ -155,7 +156,7 @@ def plate1(D, SC, BL, out):
     scatter_all(axA2, z["emb"], NAVY, s=1.4, alpha=0.55)
     head(axA1, "Leiden", GOLD_INK, f"{kl} clusters reported")
     head(axA2, "FISSURE", NAVY, f"{kf} cluster")
-    axA1.set_xlabel(f"UMAP, all {len(z['emb']):,} points", fontsize=6.6, color="#555555", loc="left")
+    axA1.set_xlabel(f"MERIDIAN, all {len(z['emb']):,} points", fontsize=6.6, color="#555555", loc="left")
     panel_title(axA1, "A", "One Gaussian blob, no structure", dx=-2)
 
     # B: Swiss roll
@@ -223,9 +224,9 @@ def plate1(D, SC, BL, out):
     rare_ids = [k for k in np.argsort(np.bincount(yt)) if k != giant]
     scatter_all(axD, emb, many_colors(L["k_pred"], 11)[z["y_leiden"]], s=0.8, alpha=0.75)
     head(axD, "Leiden", GOLD_INK, f"{L['k_pred']} clusters reported")
-    axD.text(0.97, 0.03, f"largest piece: {pct(L['giant_dom_frac'])}% of\nthe big population\nrare-group F1 {f3(L['rare_f1'])}\nARI {f3(L['ari'])}",
-             transform=axD.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
-    axD.set_xlabel(f"UMAP, all {n:,} points", fontsize=6.6, color="#555555", loc="left")
+    axD.set_xlabel(f"MERIDIAN, all {n:,} points\nlargest piece: {pct(L['giant_dom_frac'])}% of the big population\n"
+                   f"rare-group F1 {f3(L['rare_f1'])}, ARI {f3(L['ari'])}", fontsize=6.6, color="#555555", loc="left",
+                   linespacing=1.4)
     panel_title(axD, "D", "A single big population is cut apart", dx=-2)
 
     yf = z["y_fissure"]
@@ -243,13 +244,13 @@ def plate1(D, SC, BL, out):
         axE.scatter(emb[mk, 0], emb[mk, 1], c=col, s=7, alpha=0.95, linewidths=0.25, edgecolors="white",
                     rasterized=True, zorder=3)
         if tk in rare_ids:
-            used[tk] = (emb[mk].mean(0), col)
+            used[tk] = (np.median(emb[mk], axis=0), col)   # median: sits on the group, not between strays
     missed = [tk for tk in rare_ids if tk not in used]
     for tk in missed:                                # rare groups left inside the big cluster: open grey rings
         mk = (yt == tk) & m
         axE.scatter(emb[mk, 0], emb[mk, 1], s=8, facecolors="none", edgecolors="#6B6B6B", linewidths=0.45,
                     rasterized=True, zorder=3)
-        used[tk] = (emb[yt == tk].mean(0), "#555555")
+        used[tk] = (np.median(emb[yt == tk], axis=0), "#555555")
     embed_frame(axE)
     axE.set_xlim(axD.get_xlim()); axE.set_ylim(axD.get_ylim())
     fig.canvas.draw()
@@ -257,6 +258,10 @@ def plate1(D, SC, BL, out):
     cents = {tk: tr(c) for tk, (c, _) in used.items()}
     rare_px = tr(emb[yt != giant])
     cands = [((9, 0), "left", "center"), ((-9, 0), "right", "center"), ((0, 8), "center", "bottom"), ((0, -8), "center", "top")]
+    cands += [((24 * cx, 24 * cy), "left" if cx > 0 else "right" if cx < 0 else "center",
+               "bottom" if cy > 0 else "top" if cy < 0 else "center")
+              for cx, cy in ((1, 1), (1, -1), (-1, 1), (-1, -1), (0, 1.3), (0, -1.3), (1.5, 0), (-1.5, 0))]   # these get a leader
+    giant_px = tr(emb[yt == giant])
     (ax0, ay0), (ax1, ay1) = tr((axE.get_xlim()[0], axE.get_ylim()[0])), tr((axE.get_xlim()[1], axE.get_ylim()[1]))
     px = fig.dpi / 72.0
     placed = []
@@ -274,6 +279,9 @@ def plate1(D, SC, BL, out):
             dist = np.hypot(ddx, ddy)
             mine = np.hypot(*(rare_px - cents[tk]).T) < 12 * px
             score = dist[~mine].min() if (~mine).any() else 0
+            score = min(score, 14 * px) - (3 * px if max(abs(dx), abs(dy)) > 9 else 0)   # near spot wins when clear
+            covered = ((giant_px[:, 0] > x0) & (giant_px[:, 0] < x0 + wpx) & (giant_px[:, 1] > y0) & (giant_px[:, 1] < y0 + hpx)).sum()
+            score -= 1e4 * (covered > 3)                 # never set a label on top of the big population
             for bx, by, bw, bh in placed:            # and clear of labels already placed
                 gap = np.hypot(max(0, bx - x0 - wpx, x0 - bx - bw), max(0, by - y0 - hpx, y0 - by - bh))
                 score = min(score, gap)
@@ -283,21 +291,19 @@ def plate1(D, SC, BL, out):
         if bbox is not None:
             placed.append(bbox)
         axE.annotate(txt, xy=c, xytext=(dx, dy), textcoords="offset points", ha=ha, va=va, fontsize=6.6, color=col,
-                     fontweight="normal" if tk in missed else "bold", path_effects=HALO, zorder=5)
+                     fontweight="normal" if tk in missed else "bold", path_effects=HALO, zorder=5,
+                     arrowprops=dict(arrowstyle="-", color=col, lw=0.5, shrinkA=1, shrinkB=3) if max(abs(dx), abs(dy)) > 9 else None)
     nfound = len(rare_ids) - len(missed)
     head(axE, "FISSURE", NAVY, f"{F['k_pred']} cluster{'s' if F['k_pred'] != 1 else ''} reported")
-    axE.text(0.97, 0.03, f"big population: {pct(F['giant_dom'])}%\nin one piece\n{nfound} of {len(rare_ids)} rare groups separated\n"
-                         f"rare-group F1 {f3(F['rare_f1'])}\nARI {f3(F['ari'])}",
-             transform=axE.transAxes, fontsize=6.6, color=INK, va="bottom", ha="right", linespacing=1.35)
-    gx, gy = emb[yt == giant].mean(0)
-    axE.text(gx, gy, f"big population\n({pct((yt == giant).sum() / n, 1)}% of points)", ha="center", va="center",
-             fontsize=6.4, color="#666666")
     key = []
     if nfound:
         key.append("colour: rare groups separated")
     if missed:
         key.append("rings: rare groups not separated")
-    axE.set_xlabel("; ".join(key) + " (share of points)", fontsize=6.6, color="#555555", loc="left")
+    axE.set_xlabel(f"grey: big population ({pct((yt == giant).sum() / n, 1)}% of points)\n"
+                   + "; ".join(key) + " (share of points)\n"
+                   + f"{pct(F['giant_dom'])}% in one piece; rare-group F1 {f3(F['rare_f1'])}, ARI {f3(F['ari'])}", fontsize=6.6, color="#555555", loc="left",
+                   linespacing=1.4)
     if not missed:
         ttl = f"Kept whole, all {len(rare_ids)} rare groups found"
     elif nfound == 0:
@@ -442,9 +448,9 @@ def plate2(D, SC, BL, out):
         return "; ".join(parts) if parts else "one cluster per digit"
     head(axA, "FISSURE", NAVY, f"{F['k_pred']} clusters  ARI {f3(F['ari'])}  NMI {f3(F['nmi'])}  {rnd(F['time_s'], 2)} s", fs=6.3)
     head(axB, "Leiden", GOLD_INK, f"{L['k_pred']} clusters  ARI {f3(L['ari'])}  NMI {f3(L['nmi'])}  {rnd(L['time_s'], 2)} s", fs=6.3)
-    axA.set_xlabel(f"all {len(z['emb']):,} images, {n_true} digits\n{note(fm, fs)}", fontsize=6.6, color="#555555",
+    axA.set_xlabel(f"MERIDIAN, all {len(z['emb']):,} images\n{note(fm, fs)}", fontsize=6.6, color="#555555",
                    loc="left", linespacing=1.4)
-    axB.set_xlabel(f"UMAP, coloured by majority digit\n{note(lm, ls_)}", fontsize=6.6, color="#555555",
+    axB.set_xlabel(f"MERIDIAN, coloured by majority digit\n{note(lm, ls_)}", fontsize=6.6, color="#555555",
                    loc="left", linespacing=1.4)
     panel_title(axA, "A", "Digits, no settings")
     panel_title(axB, "B", "Digits, Leiden default (1.0)")
@@ -460,7 +466,7 @@ def plate2(D, SC, BL, out):
     scatter_all(axC2, z["emb"], match_colors(z["y_leiden"], z["y_true"], pal), s=1.1, alpha=0.75)
     head(axC1, "FISSURE", NAVY, f"{F['k_pred']} clusters   ARI {f3(F['ari'])}   {rnd(F['time_s'], 2)} s")
     head(axC2, "Leiden", GOLD_INK, f"{L['k_pred']} clusters   ARI {f3(L['ari'])}   {rnd(L['time_s'], 2)} s")
-    axC1.set_xlabel(f"UMAP, all {len(z['emb']):,} cells; {len(np.unique(z['y_true']))} annotated types",
+    axC1.set_xlabel(f"MERIDIAN, all {len(z['emb']):,} cells; {len(np.unique(z['y_true']))} annotated types",
                     fontsize=6.6, color="#555555", loc="left")
     panel_title(axC1, "C", "Human pancreas")
 
@@ -554,7 +560,7 @@ def plate2(D, SC, BL, out):
     if agree[0] == agree[-1] == 1.0:
         agree_txt = "100%"
     else:
-        agree_txt = span(pct(agree[0], 2), pct(agree[-1], 2)) + "%"
+        agree_txt = span(*(pct(v, 0 if v == 1.0 else 2) for v in (agree[0], agree[-1]))) + "%"
     facts = [(span(rnd(rate[0] / 1e3, 0), rnd(rate[-1] / 1e3, 0), "k"), "points assigned\nper second"),
              (agree_txt, "fitted points given\ntheir own label again"),
              (span(rnd(auc[0], 2), rnd(auc[-1], 2)), "AUROC flagging\nunseen classes")]
