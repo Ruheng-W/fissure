@@ -794,3 +794,74 @@ def test_v080_dc_bypass_weak_contact_exact_without_warning():
             kappa = _dc_bypass(links, 0, 1, ext)
         assert len(caught) == 0, f"Unexpected warning at w={w}: {caught}"
         assert abs(kappa - 1.5) < 1e-12, f"Expected kappa=1.5 at w={w}, got {kappa}"
+
+
+def test_v080_depth_association_rejects_bool_and_non_numeric_inputs():
+    """Diagnostic depth extraction skips bool/categorical/non-real obs and matrices without crashing."""
+    import warnings
+    from scipy import sparse
+    anndata = pytest.importorskip("anndata")
+    pd = pytest.importorskip("pandas")
+
+    complex_warn = getattr(getattr(np, "exceptions", np), "ComplexWarning", Warning)
+    rng = np.random.default_rng(88)
+    X_pca = np.vstack([rng.normal(0.0, 0.3, (40, 4)), rng.normal(6.0, 0.3, (40, 4))]).astype(np.float32)
+    idx = [f"c{i}" for i in range(80)]
+    valid_counts = np.concatenate([np.full(40, 100.0), np.full(40, 500.0)])
+
+    assert tl._obs_numeric_counts(np.array([], dtype=np.float64), 0) is None
+
+    for bad_col in (
+        pd.array(["low", "high"] * 40, dtype="string"),
+        pd.Categorical(["low", "high"] * 40),
+        pd.Categorical(valid_counts.astype(np.int64)),
+        pd.Series([100, 200] * 39 + [100, pd.NA], index=idx, dtype=object),
+        pd.Series([True, False] * 40, index=idx, dtype=object),
+        pd.Series([100.0] * 79 + [np.complex128(500.0 + 1j)], index=idx, dtype=object),
+        np.array([True, False] * 40, dtype=bool),
+        pd.array([True, False] * 39 + [True, pd.NA], dtype="boolean"),
+        pd.array([100, 200] * 39 + [100, pd.NA], dtype="Int64"),
+    ):
+        ad_bad = anndata.AnnData(
+            X=X_pca.copy(),
+            obs=pd.DataFrame({"total_counts": bad_col, "n_counts": valid_counts}, index=idx),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            tl.fissure(ad_bad, device="cpu")
+        assert not any(issubclass(w.category, complex_warn) for w in caught)
+        assert ad_bad.uns["fissure"]["depth_association"]["source"] == "obs['n_counts']"
+
+    for good_col in (
+        pd.array(valid_counts.astype(np.int64), dtype="Int64"),
+        pd.array(valid_counts, dtype="Float64"),
+        pd.Series(valid_counts.astype(int).tolist(), index=idx, dtype=object),
+    ):
+        ad_ok = anndata.AnnData(X=X_pca.copy(), obs=pd.DataFrame({"total_counts": good_col}, index=idx))
+        tl.fissure(ad_ok, device="cpu")
+        assert ad_ok.uns["fissure"]["depth_association"]["source"] == "obs['total_counts']"
+
+    bool_mat = rng.integers(0, 2, size=(80, 4)).astype(bool)
+    cplx_mat = (rng.integers(0, 5, size=(80, 4)) + 1j * rng.integers(1, 3, size=(80, 4))).astype(np.complex128)
+    bad_mats = (
+        sparse.csr_matrix(bool_mat),
+        bool_mat,
+        np.full((80, 4), "x", dtype=object),
+        np.full((80, 4), "x", dtype="U4"),
+        sparse.csr_matrix(cplx_mat),
+        cplx_mat,
+    )
+    for bad_layer in bad_mats:
+        ad_lay = anndata.AnnData(X=X_pca.copy(), layers={"counts": bad_layer}, obs=pd.DataFrame(index=idx))
+        assert ad_lay.layers["counts"].dtype == bad_layer.dtype
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            tl.fissure(ad_lay, device="cpu")
+        assert any(issubclass(w.category, UserWarning) and "layers['counts']" in str(w.message) for w in caught)
+        assert ad_lay.uns["fissure"]["depth_association"]["source"] == "none"
+
+    for bad_x in bad_mats:
+        ad_x = anndata.AnnData(X=bad_x, obsm={"X_pca": X_pca.copy()}, obs=pd.DataFrame(index=idx))
+        assert ad_x.X.dtype == bad_x.dtype
+        tl.fissure(ad_x, use_rep="X_pca", device="cpu")
+        assert ad_x.uns["fissure"]["depth_association"]["source"] == "none"
