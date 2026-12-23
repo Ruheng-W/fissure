@@ -51,65 +51,105 @@ class _Moments:
         )
 
 
-def _scale_prediction(left, right, av, bv, delta):
-    """Signed radial-variance explanation along this displacement.
-
-    Predicts the within-block relative squared-radius mark from the axial
-    coordinate D'r with penalties for centre-estimation error tr(KM) and
-    worst-case transverse response ||PD||^2 tr(PKP). Weights the explained
-    radial variance G by the signed fraction f in [0, 1] of the observed
-    log-spread gap log(av/bv) predicted over the Mahalanobis step along D:
-      d_geo = sign(z'D) * sqrt(G) * (||D||^2 / sqrt(D'KD))
-      f     = clip(d_geo / log(av/bv), 0, 1)
-    Returns G * f >= 0 (strictly 0 when the gradient contradicts log(av/bv)).
-    """
-    if av <= 0.0 or bv <= 0.0 or left.mean.size == 0:
-        return 0.0
-    log_gap = math.log(av / bv)
-    if not math.isfinite(log_gap) or log_gap == 0.0:
-        return 0.0
-    unit = math.sqrt(av + bv)
+def _block_scale_ridge(block, variance, other, delta):
+    """Scale-standardized single-block ridge radial predictor returning (G, d_hat)."""
+    if variance <= 0.0 or block.mean.size == 0:
+        return 0.0, 0.0
+    unit = math.sqrt(variance)
     if not math.isfinite(unit) or unit <= 0.0:
-        return 0.0
+        return 0.0, 0.0
     inv = 1.0 / unit
     inv2 = inv * inv
     if not math.isfinite(inv2):
-        return 0.0
-    n = left.count + right.count
+        return 0.0, 0.0
     d_n = delta * inv
-    gradient = (left.radial / av + right.radial / bv) * (inv / n)
+    gradient = (block.radial / variance) * (inv / block.count)
     step = float(np.max(np.abs(gradient)))
     if not math.isfinite(step) or step <= 0.0:
-        return 0.0
+        return 0.0, 0.0
     axis = gradient / step
     norm = float(np.linalg.norm(axis))
     if not math.isfinite(norm) or norm <= 0.0:
-        return 0.0
+        return 0.0, 0.0
     axis /= norm
     error = d_n - float(axis @ d_n) * axis
     error -= float(axis @ error) * axis
-    scatter = (left.scatter + right.scatter) * (inv2 / n)
+    scatter = block.scatter * (inv2 / block.count)
     sampling = (
-        left.scatter * (inv2 / (left.count * left.count))
-        + right.scatter * (inv2 / (right.count * right.count))
+        block.scatter * (inv2 / (block.count * block.count))
+        + other.scatter * (inv2 / (other.count * other.count))
     )
     transverse = scatter - np.outer(axis, axis @ scatter)
     transverse -= np.outer(transverse @ axis, axis)
-    risk = float(error @ error) * max(0.0, float(transverse.trace()))
+    risk = float(error @ error) * max(0.0, float(np.trace(transverse)))
     uncertainty = float(np.sum(scatter * sampling))
     axial = max(0.0, float(d_n @ (scatter @ d_n)))
     total = axial + uncertainty + risk
-    if not math.isfinite(total) or total <= 0.0 or axial <= 0.0:
-        return 0.0
+    if not math.isfinite(total) or total <= 0.0:
+        return 0.0, 0.0
     cross = float(gradient @ d_n)
-    if cross * log_gap <= 0.0:
+    if not math.isfinite(cross):
+        return 0.0, 0.0
+    scale_t = math.sqrt(total)
+    if not math.isfinite(scale_t) or scale_t <= 0.0:
+        return 0.0, 0.0
+    ratio = cross / scale_t
+    g_val = ratio * ratio
+    d_hat = (ratio / scale_t) * float(d_n @ d_n)
+    if not math.isfinite(g_val) or not math.isfinite(d_hat):
+        return 0.0, 0.0
+    return g_val, d_hat
+
+
+def _chord_overlap(left, right, delta):
+    """Zero-KDE inverse 1D Fisher F-ratio along delta in [0, 1] from block second moments."""
+    d2 = float(delta @ delta)
+    if not math.isfinite(d2) or d2 <= 0.0 or left.mean.size == 0:
+        return 1.0
+    dn = math.sqrt(d2)
+    if not math.isfinite(dn) or dn <= 0.0:
+        return 1.0
+    axis = delta / dn
+    s2_l = max(0.0, float(axis @ (left.scatter @ axis)) / left.count)
+    s2_r = max(0.0, float(axis @ (right.scatter @ axis)) / right.count)
+    total_n = left.count + right.count
+    p_l = left.count / total_n
+    p_r = right.count / total_n
+    within = p_l * s2_l + p_r * s2_r
+    between = p_l * p_r * d2
+    if not math.isfinite(within) or not math.isfinite(between) or between <= 0.0:
+        return 1.0
+    return min(1.0, within / between)
+
+
+def _adjusted_scale_distance(left, right, av, bv, delta, rank):
+    """Conjugate residualization & variance inflation weighted by squared inverse 1D Fisher ratio."""
+    if not math.isfinite(av) or not math.isfinite(bv) or av <= 0.0 or bv <= 0.0 or left.mean.size == 0:
         return 0.0
-    explained = float(np.square(cross)) / total
-    d_geo = math.copysign(
-        math.sqrt(explained) * float(d_n @ d_n) / math.sqrt(axial), cross
-    )
-    frac = min(1.0, d_geo / log_gap)
-    return explained * frac
+    shape = _scale_distance(av, bv, left.count, right.count, rank)
+    if not math.isfinite(shape) or shape <= 0.0:
+        return 0.0
+    log_gap = math.log(av / bv)
+    if not math.isfinite(log_gap) or log_gap == 0.0:
+        return shape
+    inv_f = _chord_overlap(left, right, delta)
+    if inv_f <= 0.0:
+        return shape
+    g_l, dh_l = _block_scale_ridge(left, av, right, delta)
+    g_r, dh_r = _block_scale_ridge(right, bv, left, delta)
+    f_l = min(1.0, dh_l / log_gap) if dh_l * log_gap > 0.0 else 0.0
+    f_r = min(1.0, dh_r / log_gap) if dh_r * log_gap > 0.0 else 0.0
+    c_m = 0.5 * rank * (inv_f * inv_f)
+    s_l = c_m * g_l * f_l
+    s_r = c_m * g_r * f_r
+    prec = s_l + s_r
+    if prec <= 0.0:
+        return shape
+    d_hat = (s_l * dh_l + s_r * dh_r) / (1.0 + prec)
+    theta = log_gap if abs(d_hat) >= abs(log_gap) else d_hat
+    half = 0.5 * theta
+    res_shape = _scale_distance(av * math.exp(-half), bv * math.exp(half), left.count, right.count, rank)
+    return min(shape, res_shape) / (1.0 + prec)
 
 
 def _blocks(x, labels, owner):
@@ -170,109 +210,6 @@ def _exchange(indptr, indices, weights, volume, scale, dimension):
             shift[i] += weights[slot] * (endpoint / volume[middle])
         shift[i] = math.log1p(shift[i] / volume[i])
     return shift
-
-
-def _radial_noise(x, labels, owner, parts, within, quotient, volume):
-    """Estimate excess radial scatter, conditioning out centre contrasts.
-
-    Whiten by within/n + between/(k-1). Form the between scatter *after*
-    standardizing on the residual: otherwise an arbitrarily distant group
-    can erase the residual directions by cancellation in a Gram matrix.
-    """
-    n, d = x.shape
-    k = len(parts)
-    means = np.stack([part.mean for part in parts])
-    counts = np.asarray([part.count for part in parts])
-    factor = np.linalg.cholesky(within)
-    contrasts = np.sqrt(counts)[:, None] * means
-    white = np.linalg.solve(factor, contrasts.T).T
-    # Complete the right basis, but never form a k-by-k matrix when k > d.
-    _, singular, vt = np.linalg.svd(white, full_matrices=k < d)
-    singular = np.pad(singular, (0, d - len(singular)))
-    dimension = np.sum(1.0 / (1.0 + singular**2))
-    scales = np.hypot(1.0 / math.sqrt(n), singular / math.sqrt(k - 1))
-    whitening = np.linalg.solve(factor.T, vt.T / scales)
-    log_ratio = np.zeros(k)
-    variance = np.zeros(k)
-    radii = np.zeros(k)
-    fourth = np.zeros(k)
-    scatter = np.zeros((k, d, d))
-    for i, block in _blocks(x, labels, owner):
-        residuals = (block - means[i]) @ whitening
-        radius2 = np.einsum("ij,ij->i", residuals, residuals)
-        radii[i] += radius2.sum()
-        fourth[i] += radius2 @ radius2
-        scatter[i] += residuals.T @ residuals
-    for i, part in enumerate(parts):
-        total = radii[i]
-        if total == 0.0:
-            continue
-        m = part.count
-        shape = scatter[i] / total
-        expected = (1.0 + 2.0 * np.sum(shape * shape)) * (m - 1) / (m + 1)
-        observed = m * fourth[i] / (total * total)
-        log_ratio[i] = math.log(observed / expected)
-        variance[i] = _haar_variance(shape, m - 1) / expected**2
-    # Common log excess constrained to be nonnegative. The null and an
-    # exponential scale alternative have equal prior odds. Marginalize the
-    # latter against the normal approximation to the measured log moment;
-    # weight the unpenalized effect estimate by its posterior support.
-    # A change in the local scale of neighboring populations also
-    # broadens radii. Subtract its observable log moment *before* fitting
-    # the common excess. Both expectations refer to the stationary walk.
-    # One prior residual per fitted centre accounts for the lost degree
-    # of freedom; all observations contribute to the common unit.
-    shares = volume / volume.sum()
-    prior = radii.sum() / n
-    scale = (radii + prior) / counts if prior else np.ones(k)
-    explained = _exchange(
-        quotient.indptr, quotient.indices, quotient.data, volume, scale, dimension
-    )
-    effect = max(0.0, shares @ (log_ratio - explained))
-    error = math.sqrt((shares * shares) @ variance)
-    # Finite-sample Wishart effective-rank contraction for each m-row block
-    # (df = m_i - 1) in d dimensions: E[tr(T^2)] ~ 1/d + 1/h -> h / (h + d).
-    dof = np.maximum(0.0, counts - 1.0)
-    contraction = dof / (dof + d)
-    rate = 1.0 + 0.5 * d * float(shares @ contraction)
-    if effect and error:
-        a = effect / error - rate * error
-        log_bf = math.log(rate * error) + 0.5 * math.log(2 * math.pi) + log_ndtr(a) + 0.5 * a * a
-        effect *= expit(log_bf)
-    excess = rate * math.expm1(effect)
-    return dimension * contraction, excess / (1.0 + excess), np.exp(-log_ratio)
-
-
-def _uncertainty(quotient, volume, dimension, excess, reliability):
-    """Log volume of scale uncertainty after observing a quotient step.
-
-    For each centred block indicator, r is the fraction of its squared
-    norm retained by one step, i.e. its conditional chi-square contraction.
-    Average log volumes under the same walk, not uniformly over blocks.
-    """
-    pi = volume / volume.sum()
-    inv = 1.0 / np.sqrt(volume)
-    walk = quotient.multiply(inv[:, None]).multiply(inv).tocsr()
-    # Q = walk - sqrt(pi) sqrt(pi)'. Its squared row norms are the row
-    # norms of walk squared minus pi. Only round-off can put r outside
-    # [0, 1]; below machine resolution the contraction is unresolvable.
-    norm2 = np.asarray(walk.multiply(walk).sum(axis=1)).ravel() - pi
-    retained = np.clip(norm2 / (1.0 - pi), np.finfo(float).eps, 1.0)
-    losses = np.log1p(excess * (1.0 - retained) / retained)
-    inflation = 0.5 * float(pi @ (dimension * losses))
-    # Effective contrast count sum_ij rel[i] Q[i,j]^2 rel[j], weighting each
-    # block's radial reliability by its own 1-step variance retention R_i so
-    # weakly retained heavy-tail cones cannot accumulate O(K) phantom witnesses.
-    rel = reliability * retained
-    a = rel * np.sqrt(pi)
-    witnesses = rel @ (walk.multiply(walk) @ rel)
-    witnesses += (pi @ rel) ** 2 - 2.0 * (a @ (walk @ a))
-    # The Poisson zero-witness probability discounts only *excess* volume;
-    # the reference likelihood itself is evaluated for each candidate pair.
-    if inflation == 0.0:
-        return -math.inf
-    log_excess = inflation + math.log(-math.expm1(-inflation))
-    return log_excess - max(0.0, witnesses)
 
 
 def _contrasts(counts, means):
@@ -548,9 +485,7 @@ class _Background:
         scale = float(d_left @ d_left + d_right @ d_right) / spread
         delta = left.mean - right.mean
         distance = 0.25 * self.rank * float(delta @ delta) / spread
-        shape = _scale_distance(av, bv, left.count, right.count, self.rank)
-        predicted = _scale_prediction(left, right, av, bv, delta)
-        shape /= 1.0 + 0.5 * self.rank * predicted
+        shape = _adjusted_scale_distance(left, right, av, bv, delta, self.rank)
         background = 0.25 * np.log1p(self.rank * scale * self.spectrum).sum()
         fraction = scale / (1.0 + scale)
         information = 0.5 * self.rank * fraction * fraction
@@ -1045,8 +980,8 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
     while True:
         for i, j in _frontier(links, volume):
             c_dir = links[i].get(j, 0.0)
-            ai = ext_arr[i] - c_dir
-            aj = ext_arr[j] - c_dir
+            ai = sum(val for t, val in links[i].items() if t != j)
+            aj = sum(val for t, val in links[j].items() if t != i)
             has_ext = (ai > 0.0) or (aj > 0.0)
             identity = (generation[i], generation[j], has_ext)
             if identity not in base_cache:
@@ -1086,14 +1021,14 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
         parts[i] = parts[i].join(parts[j])
         parts[j] = None
         volume[i] += volume[j]
-        c_ij = links[i].pop(j)
+        links[i].pop(j)
         del links[j][i]
-        ext_arr[i] += ext_arr[j] - 2.0 * c_ij
-        ext_arr[j] = 0.0
         for t, weight in links[j].items():
             del links[t][j]
             links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
         links[j].clear()
+        ext_arr[i] = sum(links[i].values())
+        ext_arr[j] = 0.0
 
     result = np.empty_like(z)
     for label, rows in enumerate(r for r in group if r is not None):

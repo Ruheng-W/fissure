@@ -18,7 +18,7 @@ import scipy.sparse as sp
 from numba import njit
 from scipy.special import gammaln
 
-from ._knn import compute_knn
+from ._knn import compute_knn, compute_knn_dual
 
 
 def _pilot(n):
@@ -145,22 +145,24 @@ def contacts(sites, device, dimension, shell_width, spread=None):
     pilot = int(_pilot(n))
     # Allocation estimate only. A wider supported width is always honored.
     capacity = min(n - 1, math.ceil(pilot * math.sqrt(pilot)))
-    idx, dist = compute_knn(sites, capacity, device, spread=spread)
-    width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
     # Query interpolation is a different task. Keep the original pooled
     # reference width, Euclidean distances and serialization contract exactly
     # so query distances (measured without within-site spread) match frozen radii.
-    graph_width = math.ceil(width.max())
     if spread is None:
+        idx, dist = compute_knn(sites, capacity, device, spread=None)
+        width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
+        graph_width = math.ceil(width.max())
         prediction = math.ceil(shell_width(dist, pilot, dimension)[0])
         needed = max(prediction, graph_width)
         if needed > capacity:
             idx, dist = compute_knn(sites, needed, device, spread=None)
         frozen = dist[:, :prediction].copy()
     else:
+        (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread)
+        width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
+        graph_width = math.ceil(width.max())
         if graph_width > capacity:
             idx, dist = compute_knn(sites, graph_width, device, spread=spread)
-        _, raw_dist = compute_knn(sites, capacity, device, spread=None)
         prediction = math.ceil(shell_width(raw_dist, pilot, dimension)[0])
         if prediction > capacity:
             _, raw_dist = compute_knn(sites, prediction, device, spread=None)

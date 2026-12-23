@@ -403,7 +403,7 @@ def _assert_refines(fine: np.ndarray, coarse: np.ndarray) -> None:
 
 def test_fine_hierarchy_margin_order_monotonicity_and_ties():
     """Sub-canonical unwinding picks smallest exposed margin, respects parent order, and breaks ties canonically."""
-    from fissure._core import _collapse, _fine_hierarchy
+    from fissure._core import _collapse, _fine_hierarchy_full
 
     # 5 candidate leaves with distinct 1D centers at 0, 1, 2, 3, 4 (given in scrambled raw order).
     sites = np.array([[0.0], [1.0], [2.0], [3.0], [4.0]], dtype=np.float64)
@@ -415,7 +415,7 @@ def test_fine_hierarchy_margin_order_monotonicity_and_ties():
     # Exposed roots are node 6 (margin 4.0) and node 7 (margin 1.0): even though node 5 inside A has
     # margin 0.2, node 7 MUST split first (K=2->3), then node 6 (K=3->4), then node 5 (K=4->5).
     merges = [(3, 1, 0.2), (5, 4, 4.0), (0, 2, 1.0)]
-    cand_ref, joins = _fine_hierarchy(z_cand, merges, sites, count)
+    cand_ref, joins, _, _ = _fine_hierarchy_full(z_cand, merges, sites, count)
     np.testing.assert_array_equal(cand_ref, np.arange(5, dtype=np.int32))
     assert joins.shape == (3, 2) and joins.dtype == np.int32
     for t in range(len(joins)):
@@ -434,14 +434,14 @@ def test_fine_hierarchy_margin_order_monotonicity_and_ties():
     # Exact tie (0.0 and +inf) and swapped child order produce identical canonical join table.
     merges_tie_a = [(3, 1, 0.0), (0, 2, 0.0)]
     merges_tie_b = [(2, 0, 0.0), (1, 3, 0.0)]
-    _, ja = _fine_hierarchy(z_cand, merges_tie_a, sites, count)
-    _, jb = _fine_hierarchy(z_cand, merges_tie_b, sites, count)
+    _, ja, _, _ = _fine_hierarchy_full(z_cand, merges_tie_a, sites, count)
+    _, jb, _, _ = _fine_hierarchy_full(z_cand, merges_tie_b, sites, count)
     np.testing.assert_array_equal(ja, jb)
     # {0,1} has smaller canonical min_leaf than {3,4}, so {0,1} unwinds first (applied last in joins).
     ct = _collapse(5, ja[:1])
     assert ct[0] != ct[1] and ct[3] == ct[4]
 
-    _, j_inf = _fine_hierarchy(z_cand, [(3, 1, float("inf")), (0, 2, 0.5)], sites, count)
+    _, j_inf, _, _ = _fine_hierarchy_full(z_cand, [(3, 1, float("inf")), (0, 2, 0.5)], sites, count)
     ci = _collapse(5, j_inf[:1])
     assert ci[0] == ci[1] and ci[3] != ci[4]
 
@@ -662,16 +662,11 @@ def test_v080_pure_dc_bypass_skewed_200k_and_wishart_small_n():
     z0 = _propose.propose(w)
     q0 = _propose.contract(w, z0)
     v0 = np.asarray(q0.sum(axis=1)).ravel()
-    parts = [None] * len(v0)
-    for bi, blk in _stats._blocks(xr, z0, owner):
-        mu = blk.mean(axis=0); dl = blk - mu
-        pt = _stats._Moments(len(blk), mu, dl.T @ dl)
-        parts[bi] = pt if parts[bi] is None else parts[bi].join(pt)
-    within = sum(pt.scatter for pt in parts)
-    within.flat[:: 51] += 1e-3
-    dim_arr, _, _ = _stats._radial_noise(xr, z0, owner, parts, within, q0, v0)
-    assert isinstance(dim_arr, np.ndarray) and dim_arr.ndim == 1
-    assert float(dim_arr.max()) < 50.0 * 0.85
+    _, bg = _stats._background(xr, ev, z0, owner, q0, v0, w)
+    contr0 = bg.local_model["contr0"]
+    contr = bg.local_model["contr"]
+    assert isinstance(contr0, np.ndarray) and contr0.ndim == 1
+    assert float(contr0.max()) < 0.85 and float(contr.max()) < 0.85
 
 
 def test_v080_empty_zero_column_latent_and_tl_integer_depth(tmp_path):
@@ -910,50 +905,56 @@ def test_v090_biconnected_scope_tiny_100_blobs():
 
 
 def test_v090_directional_scale_discount_identity_sign_and_guards():
-    """Verify exact _Moments._shift_radial identity, signed _scale_prediction (0 on contradicting sign), and defensive guards (fails on v0.8.0)."""
+    """Verify exact _Moments._shift_radial parallel-axis identity, _chord_overlap & _adjusted_scale_distance symmetry/sign/guards."""
+    import math
     import warnings
-    from fissure._stats import _Moments, _scale_prediction
+    from fissure._stats import _Moments, _adjusted_scale_distance, _chord_overlap, _scale_distance
 
-    rng = np.random.default_rng(904)
-    # 1. Exact parallel-axis identity for _Moments._shift_radial (<= 1e-12)
-    X_a = rng.standard_normal((120, 8))
-    X_b = rng.standard_normal((80, 8)) + np.array([2.5] + [0.0] * 7)
-    X_ab = np.vstack([X_a, X_b])
-    mu_a, mu_b, mu_ab = X_a.mean(0), X_b.mean(0), X_ab.mean(0)
-    Xa_c, Xb_c, Xab_c = X_a - mu_a, X_b - mu_b, X_ab - mu_ab
-    ra = np.einsum("ij,ij->i", Xa_c, Xa_c)
-    rb = np.einsum("ij,ij->i", Xb_c, Xb_c)
-    rab = np.einsum("ij,ij->i", Xab_c, Xab_c)
-    ma = _Moments(len(X_a), mu_a, Xa_c.T @ Xa_c, radial=Xa_c.T @ (ra - ra.mean()))
-    mb = _Moments(len(X_b), mu_b, Xb_c.T @ Xb_c, radial=Xb_c.T @ (rb - rb.mean()))
-    mab_ref = Xab_c.T @ (rab - rab.mean())
-    mab = ma.join(mb)
-    assert np.max(np.abs(mab.radial - mab_ref)) <= 1e-11
+    def _mk_moments(rows):
+        mean = rows.mean(axis=0)
+        diff = rows - mean
+        r2 = np.einsum("ij,ij->i", diff, diff)
+        return _Moments(len(rows), mean, diff.T @ diff, radial=diff.T @ r2)
 
-    # 2. Signed prediction: positive when aligned, exact 0.0 when contradicting
-    d = 6
-    delta = np.zeros(d); delta[0] = 2.0
-    grad_pos = np.zeros(d); grad_pos[0] = 200.0
-    grad_neg = np.zeros(d); grad_neg[0] = -200.0
-    scat = 50.0 * np.eye(d)
-    blk_l = _Moments(100, np.zeros(d), scat, radial=grad_pos)
-    blk_r = _Moments(100, -delta, scat, radial=grad_pos)
-    assert _scale_prediction(blk_l, blk_r, 4.0, 1.0, delta) > 0.0
-    blk_l_bad = _Moments(100, np.zeros(d), scat, radial=grad_neg)
-    blk_r_bad = _Moments(100, -delta, scat, radial=grad_neg)
-    assert _scale_prediction(blk_l_bad, blk_r_bad, 4.0, 1.0, delta) == 0.0
+    rng = np.random.default_rng(902)
+    X_a = rng.standard_normal((70, 8))
+    X_b = rng.standard_normal((50, 8)) + 1.5
+    joined = _mk_moments(X_a).join(_mk_moments(X_b))
+    exact = _mk_moments(np.vstack([X_a, X_b]))
+    np.testing.assert_allclose(joined.mean, exact.mean, atol=1e-13)
+    np.testing.assert_allclose(joined.scatter, exact.scatter, atol=1e-12)
+    np.testing.assert_allclose(joined.radial, exact.radial, atol=1e-12)
 
-    # 3. Direct-caller defensive guards (0 warnings on extreme/degenerate inputs)
+    # Signed directional discount: strictly < raw shape when aligned, strictly == raw shape when contradicting!
+    x_l = rng.standard_normal((150, 5))
+    x_r = rng.standard_normal((150, 5))
+    x_l[:, 0] += 0.5 * np.sum(x_l[:, 1:] ** 2, axis=1)
+    m_l, m_r = _mk_moments(x_l), _mk_moments(x_r)
+    av, bv = float(m_l.scatter.trace() / m_l.count), float(m_r.scatter.trace() / m_r.count)
+    d_align = np.array([2.0, 0.0, 0.0, 0.0, 0.0])
+    d_contra = -d_align
+    raw_s = _scale_distance(av, bv, m_l.count, m_r.count, 5.0)
+    adj_align = _adjusted_scale_distance(m_l, m_r, av, bv, d_align, 5.0)
+    adj_contra = _adjusted_scale_distance(m_l, m_r, av, bv, d_contra, 5.0)
+    assert adj_align < raw_s
+    assert adj_contra == raw_s
+    # Swap symmetry of _chord_overlap and _adjusted_scale_distance
+    assert abs(_chord_overlap(m_l, m_r, d_align) - _chord_overlap(m_r, m_l, -d_align)) <= 1e-14
+    assert abs(adj_align - _adjusted_scale_distance(m_r, m_l, bv, av, -d_align, 5.0)) <= 1e-12
+
+    # Direct-caller defensive guards across extreme scales (1e-100..1e100, zero/neg/NaN): 0 warnings, finite!
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        assert _scale_prediction(blk_l, blk_r, 0.0, 1.0, delta) == 0.0
-        assert _scale_prediction(blk_l, blk_r, 1.0, -1.0, delta) == 0.0
-        assert _scale_prediction(blk_l, blk_r, 2.0, 2.0, delta) == 0.0
-        assert _scale_prediction(blk_l, blk_r, 1e-320, 1e-321, delta) == 0.0
-        assert np.isfinite(_scale_prediction(blk_l, blk_r, 1e100, 1e99, delta * 1e50))
-        empty_b = _Moments(10, np.zeros(0), np.zeros((0, 0)), radial=np.zeros(0))
-        assert _scale_prediction(empty_b, empty_b, 2.0, 1.0, np.zeros(0)) == 0.0
-    assert len(rec) == 0, f"Unexpected warnings in _scale_prediction: {rec}"
+        for scale_e in (1e-100, 1e-160, 1e100):
+            sx = math.sqrt(scale_e)
+            ml_s = _Moments(m_l.count, m_l.mean * sx, m_l.scatter * scale_e, radial=m_l.radial * (scale_e * sx))
+            mr_s = _Moments(m_r.count, m_r.mean * sx, m_r.scatter * scale_e, radial=m_r.radial * (scale_e * sx))
+            s_val = _adjusted_scale_distance(ml_s, mr_s, av * scale_e, bv * scale_e, d_align * sx, 5.0)
+            assert math.isfinite(s_val)
+            assert abs(s_val - adj_align) <= 1e-11
+        for bad_av, bad_bv in [(0.0, bv), (av, -1.0), (float("nan"), bv), (av, av)]:
+            assert math.isfinite(_adjusted_scale_distance(m_l, m_r, bad_av, bad_bv, d_align, 5.0))
+    assert len(rec) == 0
 
 
 def test_v090_unbiased_voronoi_spread_knn():
@@ -1104,3 +1105,172 @@ def test_v090_packed_reference_predict_novelty_calibration():
     _, dist_raw = compute_knn(sites, frozen.shape[1], "cpu", spread=None)
     assert float(np.median(dist_sp[:, 0])) > float(np.median(dist_raw[:, 0])) + 1.0
     np.testing.assert_allclose(frozen, dist_raw, rtol=0.0, atol=1e-12)
+
+
+def test_v0100_empty_zero_column_refit_resets_stale_attributes():
+    """Refitting an already-fitted multi-component Fissure on (N, 0) resets all stale state."""
+    import warnings
+
+    rng = np.random.default_rng(9201)
+    X_multi = np.vstack([
+        rng.standard_normal((120, 6)),
+        rng.standard_normal((120, 6)) + 50.0,
+    ]).astype(np.float32)
+    m = Fissure(device="cpu").fit(X_multi)
+    assert m.n_clusters_ == 2
+    assert m._children is not None and len(m._children) == 2
+
+    X_empty = np.empty((45, 0), dtype=np.float32)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        m.fit(X_empty)
+    assert any(issubclass(w.category, UserWarning) for w in rec)
+    assert m.n_clusters_ == 1
+    assert m.labels_.shape == (45,) and np.all(m.labels_ == 0)
+    assert m.linkage_.shape == (0, 4)
+    assert m._children is None
+    assert m._cc_labels_ref is None and m._cc_leaf_maps is None and m._cc_cand_maps is None
+    assert m._leaf_mass_.shape == (1,) and float(m._leaf_mass_[0]) == 45.0
+    assert m._leaf_centres_raw_.shape == (1, 0)
+    assert m._cand_centres_raw_.shape == (1, 0)
+    assert m._join_scores_.shape == (0,)
+    assert not m._is_megascale
+    np.testing.assert_array_equal(m.cut(1), np.zeros(45, dtype=np.int32))
+    probs, nov = m.predict_proba(np.empty((10, 0), dtype=np.float32))
+    assert probs.shape == (10, 1) and np.allclose(probs, 1.0)
+    assert nov.shape == (10,) and np.allclose(nov, 0.0)
+
+
+def test_v0100_packed_predict_proba_novelty_unbiased(monkeypatch):
+    """End-to-end packed reference keeps raw-Euclidean frozen radii and unbiased novelty >= 1.0."""
+    from sklearn.metrics import roc_auc_score
+    from fissure import _knn, _support
+
+    monkeypatch.setattr(_knn, "CAPACITY", 256)
+    monkeypatch.setattr(_support, "CAPACITY", 256)
+
+    rng = np.random.default_rng(9202)
+    X_fit = rng.standard_normal((2000, 16)).astype(np.float32)
+    X_in = rng.standard_normal((500, 16)).astype(np.float32)
+    X_ood = (rng.standard_normal((500, 16)) * 2.0).astype(np.float32)
+
+    m = Fissure(device="cpu").fit(X_fit)
+    assert m._is_megascale and len(m._X_ref) == 256
+    assert m.n_clusters_ == 1
+
+    # Fused dual kNN matches separate compute_knn bit-for-bit on packed sites
+    xr = _support.Rows(X_fit)
+    sites, _, _, spread = _support.quadrature(xr, "cpu", return_spread=True)
+    assert spread is not None and float(spread.max()) > 0.0
+    (idx_sp_f, d_sp_f), (idx_r_f, d_r_f) = _knn.compute_knn_dual(sites, 20, "cpu", spread=spread)
+    idx_sp_s, d_sp_s = _knn.compute_knn(sites, 20, "cpu", spread=spread)
+    idx_r_s, d_r_s = _knn.compute_knn(sites, 20, "cpu", spread=None)
+    np.testing.assert_array_equal(idx_sp_f, idx_sp_s)
+    np.testing.assert_array_equal(d_sp_f, d_sp_s)
+    np.testing.assert_array_equal(idx_r_f, idx_r_s)
+    np.testing.assert_array_equal(d_r_f, d_r_s)
+
+    _, nov_in = m.predict_proba(X_in)
+    _, nov_ood = m.predict_proba(X_ood)
+    # Spread-inflated frozen radii would collapse in-distribution median novelty below 0.85
+    assert float(np.median(nov_in)) >= 1.0, f"Packed median novelty too low: {np.median(nov_in):.4f}"
+    auroc = roc_auc_score(np.r_[np.zeros(len(nov_in)), np.ones(len(nov_ood))], np.r_[nov_in, nov_ood])
+    assert auroc > 0.99, f"Packed OOD AUROC degraded: {auroc:.4f}"
+
+
+def test_symmetric_3clique_ring_repeated_eigenspace_row_perm():
+    """Exact 3-fold symmetric clique ring (repeated 2D Fiedler eigenspace) is row-permutation invariant."""
+    from sklearn.metrics import adjusted_rand_score
+
+    # 3 identical tight cliques rotated by 0, 120, 240 deg (exact C3 symmetry)
+    base_pts = np.array([
+        [0.0, 0.0], [0.1, 0.0], [-0.1, 0.0], [0.0, 0.1], [0.0, -0.1],
+        [0.07, 0.07], [-0.07, 0.07], [0.07, -0.07], [-0.07, -0.07],
+        [0.14, 0.0], [-0.14, 0.0], [0.0, 0.14], [0.0, -0.14],
+        [0.05, 0.12], [-0.05, 0.12], [0.05, -0.12], [-0.05, -0.12],
+        [0.12, 0.05], [-0.12, 0.05], [0.12, -0.05],
+    ], dtype=np.float64)
+    blocks = []
+    y_true = []
+    for c in range(3):
+        ang = 2.0 * np.pi * c / 3.0
+        rot = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]])
+        center = np.array([2.5 * np.cos(ang), 2.5 * np.sin(ang)])
+        blocks.append(base_pts @ rot.T + center)
+        y_true.extend([c] * len(base_pts))
+    X_ring = np.vstack(blocks).astype(np.float64)
+    y_true = np.asarray(y_true, dtype=np.int32)
+
+    ref = Fissure(device="cpu").fit(X_ring)
+    assert ref.n_clusters_ == 3
+    assert adjusted_rand_score(y_true, ref.labels_) == 1.0
+
+    for sd in range(20):
+        perm = np.random.default_rng(9300 + sd).permutation(len(X_ring))
+        m = Fissure(device="cpu").fit(X_ring[perm])
+        labels_un = m.labels_[np.argsort(perm)]
+        assert m.n_clusters_ == 3, f"perm seed {sd}: K={m.n_clusters_}"
+        assert adjusted_rand_score(ref.labels_, labels_un) == 1.0, f"perm seed {sd} flipped!"
+
+
+
+def test_v0100_fused_knn_dual_exact_parity(monkeypatch):
+    """Verify fused compute_knn_dual matches separate spread and raw compute_knn bit-for-bit on continuous and tied discrete inputs (fails on v0.9.0)."""
+    from fissure import _support
+    from fissure._knn import compute_knn, compute_knn_dual
+
+    # Packed discrete binary quadrature triggers exact spread-distance ties (catches summation-order drift)
+    monkeypatch.setattr(_support, "CAPACITY", 256)
+    X_bin = np.random.default_rng(2026).integers(0, 2, size=(1024, 24)).astype(np.float32)
+    p_sites, _, _, p_spread = _support.quadrature(_support.Rows(X_bin), "cpu", return_spread=True)
+    assert len(p_sites) == 256 and p_spread is not None
+
+    rng = np.random.default_rng(1001)
+    cases = [
+        (p_sites, p_spread),
+        (rng.standard_normal((180, 12)).astype(np.float32), rng.uniform(0.1, 2.5, size=180).astype(np.float64)),
+        (rng.integers(0, 2, size=(240, 24)).astype(np.float32), rng.uniform(0.05, 3.0, size=240).astype(np.float64)),
+        (rng.poisson(1.5, size=(240, 10)).astype(np.float32), np.full(240, 0.37, dtype=np.float64) + rng.uniform(0.0, 1e-3, size=240)),
+    ]
+    for sites, spread in cases:
+        (i_s, d_s), (i_r, d_r) = compute_knn_dual(sites, 25, "cpu", spread=spread)
+        ref_is, ref_ds = compute_knn(sites, 25, "cpu", spread=spread)
+        ref_ir, ref_dr = compute_knn(sites, 25, "cpu", spread=None)
+        assert np.array_equal(i_s, ref_is)
+        assert np.array_equal(i_r, ref_ir)
+        np.testing.assert_array_equal(d_s, ref_ds)
+        np.testing.assert_array_equal(d_r, ref_dr)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            sites_b, spread_b = cases[1]
+            (gi_s, gd_s), (gi_r, gd_r) = compute_knn_dual(sites_b, 25, "cuda", spread=spread_b)
+            (ci_s, cd_s), (ci_r, cd_r) = compute_knn_dual(sites_b, 25, "cpu", spread=spread_b)
+            assert np.array_equal(gi_s, ci_s) and np.array_equal(gi_r, ci_r)
+            np.testing.assert_array_equal(gd_s, cd_s)
+            np.testing.assert_array_equal(gd_r, cd_r)
+    except ImportError:
+        pass
+
+
+def test_v0100_zero_kde_chord_overlap_and_adjusted_scale_distance():
+    """Verify zero-KDE inverse 1D Fisher _chord_overlap and _adjusted_scale_distance contracts (fails on v0.9.0)."""
+    from fissure._stats import _Moments, _adjusted_scale_distance, _chord_overlap, _scale_distance
+
+    rng = np.random.default_rng(1002)
+    x_l = rng.standard_normal((160, 6))
+    x_r = rng.standard_normal((160, 6))
+    x_l[:, 0] += 0.6 * np.sum(x_l[:, 1:] ** 2, axis=1)
+    dl = x_l - x_l.mean(0)
+    dr = x_r - x_r.mean(0)
+    m_l = _Moments(len(x_l), x_l.mean(0), dl.T @ dl, radial=np.sum(dl * np.sum(dl ** 2, axis=1)[:, None], axis=0))
+    m_r = _Moments(len(x_r), x_r.mean(0), dr.T @ dr, radial=np.sum(dr * np.sum(dr ** 2, axis=1)[:, None], axis=0))
+    av, bv = float(m_l.scatter.trace() / m_l.count), float(m_r.scatter.trace() / m_r.count)
+    d = np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ov = _chord_overlap(m_l, m_r, d)
+    assert 0.0 < ov <= 1.0
+    assert abs(ov - _chord_overlap(m_r, m_l, -d)) <= 1e-14
+    raw = _scale_distance(av, bv, m_l.count, m_r.count, 6.0)
+    adj = _adjusted_scale_distance(m_l, m_r, av, bv, d, 6.0)
+    assert adj < raw
+    assert _adjusted_scale_distance(m_l, m_r, av, bv, -d, 6.0) == raw

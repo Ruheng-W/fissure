@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0] - 2026-12-22
+
+### Added
+- **Zero-KDE inverse 1D Fisher scale-gradient residualization (`_stats.py:_block_scale_ridge`, `_chord_overlap`, `_adjusted_scale_distance`):** Replaces count-weighted pooled radial-gradient estimation with scale-standardized per-block ridge predictors weighted by the squared inverse 1D Fisher F-ratio along the pair displacement (computed directly in $O(d^2)$ from existing block second moments, zero KDE, zero new empirical constants). Cuts unscaled pure CD14 monocyte Poisson splits from 28/30 to 1/30 (0/30 scaled; 0/240 across 4 other pure FACS types) and top-variance 10× geometric depth ramps on Zeisel from 10/10 to 0/10 (fresh 30/30 to 0/30; 0/10 Zhengmix4eq; Scanpy HVG 10× Zeisel ramps remain 3/10 -> 5/10 and 17/30 -> 15/30 on fresh seeds), keeps 0/120 Zeisel-30, 1/105 open nulls, 1/24 64–100D skewed, 0/27 (7700+) and 1/27 (0+) additional skewed, 0/9 fresh 200k, 2/27 out-of-family, 0/33 rays, and 1/70 crossed, holds `duo_trapnell`, `duo_zhengmix4eq`, `pbmc68k`, and `zeisel30_s` flat across 0.5×–2.0× discount-weight (`c_m`) and `inv_f` exponent (1–4) perturbations (while 10× ramps vary: top-var 3/0/0 and HVG 7/5/1 across 0.5×/1×/2× `c_m`, and top-var 0/0/6/10 across exponent 1–4), and moves exponential cone resolution from 461 to 462/1,000.
+- **Fused single-GEMM dual-metric k-NN above 65,536 rows (`_knn.py:compute_knn_dual`, `_scope.py:contacts`):** Computes the raw pairwise squared-distance tile once per block on both CUDA and CPU, extracting exact raw Euclidean prediction radii and spread-corrected graph neighbors from the same pass with FLOP-scaled zero-copy `_ordered` ranking (100% byte-identical clustering and packed-reference novelty/AUROC: 500k Gaussian 1.240, 500k+20k OOD AUROC 0.931 / TPR@5% 0.938, 149k fly brain 1.210). Speeds up MNIST 11.25 -> 10.27 s GPU (paired 11.40 -> 10.51 s; CPU 13.43 -> 12.14 s, paired 13.71 -> 12.37 s), Fashion-MNIST 10.27 -> 10.02 s GPU (CPU 12.71 -> 11.31 s), 1M flat 26.33 -> 23.53 s (paired 24.07 -> 20.16 s), 10M flat 102.46 -> 93.60 s (paired 97.14 -> 86.51 s, RSS 8,410 -> 8,401 MB), 10M nested 97.7 -> 89.9 s, `tl.fissure` 300k×2k 16.80 -> 16.23 s, and MNIST `predict()` 109k -> 143k cells/s.
+- **Numerical and refit hygiene (`_stats.py`, `_core.py`, `tests/`):** Computes surviving external edge weights in `coarsen()` as exact positive incident sums (eliminating $-10^{-14}$ subtraction cancellation drift), resets all stale fitted attributes on zero-feature `(N, 0)` refits, removes dead helpers (`_fine_hierarchy`, `_ensure_workers`, `_radial_noise`, `_uncertainty`, `_scale_prediction`), and adds 5 permanent regression tests (76 passed CUDA / 75 passed, 1 skipped CPU without `torch`).
+
+### Disclosed Tradeoffs
+- Non-log1p CD14 monocyte Poisson redraws remain an open frontier (`raw` PCA 15/30 -> 12/30; `binary` PCA 28/30 unchanged).
+- `gastrulation_full` shifts 0.3043 -> 0.2987 (10-atlas mean 0.4911 -> 0.4906, closer to unpacked 0.300; other 9 atlases bit-identical).
+- Paired GPU peak host RSS (`VmHWM`) rises 60–190 MB on 33k–1M runs due to multithreaded `_ordered` ranking inside CUDA processes (10M flat parent `VmHWM` drops 8,410 -> 8,401 MB); on 30 fresh CD14 seeds, unscaled splits fall 28/30 -> 0/30; on an alternative skewed-null seed family, splits are 3/24, 2/27, and 1/27 on both v0.9.0 and v0.10.0.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added

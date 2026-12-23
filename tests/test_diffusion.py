@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from fissure._stats import _contour_areas, _interface, _uncertainty, _voltage
+from fissure._stats import _background, _contour_areas, _interface, _voltage
 
 
 def test_series_resistance_below_precision_of_a_vertex_degree():
@@ -59,21 +59,33 @@ def test_voltage_and_contours_match_grounded_dense_solution(count, left):
 
 
 def test_quotient_noise_matches_dense_stationary_contrasts():
+    """Live local_model retention and witness matrix match exact dense stationary contrasts."""
+    from fissure._graph import graph
+    from fissure._propose import contract, propose
+    from fissure._support import Rows, quadrature
+
     rng = np.random.default_rng(580)
-    raw = rng.lognormal(size=(9, 9))
-    raw[rng.random(raw.shape) < 0.5] = 0
-    q = raw + raw.T
-    volume = q.sum(axis=1)
-    pi = volume / volume.sum()
-    walk = q / volume[:, None]
+    X = np.vstack([
+        rng.standard_normal((120, 6)) * 0.5,
+        rng.standard_normal((120, 6)) * 0.5 + np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        rng.standard_normal((120, 6)) * 0.5 + np.array([0.0, 4.0, 0.0, 0.0, 0.0, 0.0]),
+    ]).astype(np.float32)
+    xr = Rows(X)
+    sites, owner, count = quadrature(xr, "cpu")
+    ev = xr.span()
+    w, _, _, _, _ = graph(sites, count, "cpu", len(ev))
+    z = propose(w)
+    q0 = contract(w, z)
+    v0 = np.asarray(q0.sum(axis=1)).ravel()
+    _, bg = _background(xr, ev, z, owner, q0, v0, w)
+    lm = bg.local_model
+    q_mod = contract(w, lm["mod_of_cand"][z]).toarray()
+    vol = q_mod.sum(axis=1)
+    pi = vol / vol.sum()
+    walk = q_mod / vol[:, None]
     centered = np.eye(len(pi)) - pi
     residual = walk @ centered
-    retained = (pi @ residual**2) / (pi @ centered**2)
-    weights = rng.uniform(size=len(pi))
-    observed = (pi[:, None] * walk - np.outer(pi, pi)) / np.sqrt(np.outer(pi, pi))
-    eff = weights * retained
-    expected_count = eff @ observed**2 @ eff
-    log_volume = 0.5 * 4.5 * (pi @ np.log1p(0.75 * (1 - retained) / retained))
-    expected = np.log(np.expm1(log_volume)) - expected_count
-    assert _uncertainty(csr_matrix(q), volume, 4.5, 0.75, weights) == pytest.approx(expected)
-    assert _uncertainty(csr_matrix(q), volume, 4.5, 0, weights) == -np.inf
+    expected_ret = np.clip((pi @ residual**2) / np.maximum(pi @ centered**2, np.finfo(float).eps), np.finfo(float).eps, 1.0)
+    np.testing.assert_allclose(lm["retained"], expected_ret, rtol=1e-12, atol=1e-12)
+    assert lm["m_wit"].shape == (lm["km"], lm["km"])
+    assert np.all(lm["m_wit"] >= -1e-15)

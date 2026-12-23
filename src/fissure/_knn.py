@@ -85,6 +85,75 @@ def _shortlist(blocks, spread_blocks, has_spread, nref, query, count, exclude):
     return out
 
 
+
+@njit(cache=True, nogil=True)
+def _shortlist_dual(blocks, spread_blocks, nref, query, count, exclude):
+    """Rank raw Euclidean and spread-corrected squared distances in one tiled pass."""
+    n, d = query.shape
+    width = blocks.shape[2]
+    buf_raw = np.empty(width)
+    buf_sp = np.empty(width)
+    best_sp = np.full((n, count), np.inf)
+    out_sp = np.full((n, count), -1, np.int32)
+    best_raw = np.full((n, count), np.inf)
+    out_raw = np.full((n, count), -1, np.int32)
+    for b in range(len(blocks)):
+        offset = b * width
+        limit = min(width, nref - offset)
+        for row in range(n):
+            for t in range(width):
+                buf_raw[t] = 0.0
+                buf_sp[t] = spread_blocks[b, t]
+            for h in range(d):
+                a = query[row, h]
+                for t in range(width):
+                    diff = blocks[b, h, t] - a
+                    sq = diff * diff
+                    buf_raw[t] += sq
+                    buf_sp[t] += sq
+            if offset <= exclude[row] < offset + width:
+                omit = exclude[row] - offset
+                buf_raw[omit] = np.inf
+                buf_sp[omit] = np.inf
+            for t in range(limit):
+                v_raw = buf_raw[t]
+                if v_raw < best_raw[row, 0]:
+                    slot = 0
+                    while 2 * slot + 1 < count:
+                        child = 2 * slot + 1
+                        other = child + 1
+                        if other < count and (
+                            best_raw[row, other] > best_raw[row, child]
+                            or (best_raw[row, other] == best_raw[row, child] and out_raw[row, other] > out_raw[row, child])
+                        ):
+                            child = other
+                        if v_raw >= best_raw[row, child]:
+                            break
+                        out_raw[row, slot] = out_raw[row, child]
+                        best_raw[row, slot] = best_raw[row, child]
+                        slot = child
+                    best_raw[row, slot] = v_raw
+                    out_raw[row, slot] = offset + t
+                v_sp = buf_sp[t]
+                if v_sp < best_sp[row, 0]:
+                    slot = 0
+                    while 2 * slot + 1 < count:
+                        child = 2 * slot + 1
+                        other = child + 1
+                        if other < count and (
+                            best_sp[row, other] > best_sp[row, child]
+                            or (best_sp[row, other] == best_sp[row, child] and out_sp[row, other] > out_sp[row, child])
+                        ):
+                            child = other
+                        if v_sp >= best_sp[row, child]:
+                            break
+                        out_sp[row, slot] = out_sp[row, child]
+                        best_sp[row, slot] = best_sp[row, child]
+                        slot = child
+                    best_sp[row, slot] = v_sp
+                    out_sp[row, slot] = offset + t
+    return out_sp, out_raw
+
 def _cpu_candidates(ref, query, count, exclude, ref_spread=None):
     # Cache tiling only: one KB per feature, 64 queries sharing each tile.
     # This honours NUMBA_NUM_THREADS without enabling a non-reentrant
@@ -118,6 +187,36 @@ def _cpu_candidates(ref, query, count, exclude, ref_spread=None):
             ids = np.vstack(list(pool.map(batch, range(start, end, rows))))
             yield start, query[start:end], ids
 
+
+
+def _cpu_candidates_dual(ref, query, count, exclude, ref_spread):
+    width = min(128, len(ref))
+    rows = 64
+    block_count, remainder = divmod(len(ref), width)
+    blocks = np.zeros((block_count + bool(remainder), ref.shape[1], width))
+    stop = block_count * width
+    blocks[:block_count] = ref[:stop].reshape(block_count, width, -1).transpose(0, 2, 1)
+    if remainder:
+        blocks[-1, :, :remainder] = ref[stop:].T
+    spread_blocks = np.zeros((block_count + bool(remainder), width))
+    spread_blocks[:block_count] = ref_spread[:stop].reshape(block_count, width)
+    if remainder:
+        spread_blocks[-1, :remainder] = ref_spread[stop:]
+
+    def batch(lo):
+        part = query[lo:lo + rows]
+        return _shortlist_dual(blocks, spread_blocks, len(ref), part, count, exclude[lo:lo + rows])
+
+    workers = min(get_num_threads(), (len(query) + rows - 1) // rows)
+    if not workers:
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(query), rows * workers):
+            end = min(start + rows * workers, len(query))
+            res = list(pool.map(batch, range(start, end, rows)))
+            ids_sp = np.vstack([r[0] for r in res])
+            ids_raw = np.vstack([r[1] for r in res])
+            yield start, query[start:end], ids_sp, ids_raw
 
 @njit(cache=True, nogil=True)
 def _direct(ref, query, ids, ref_spread, query_spread, has_spread):
@@ -174,6 +273,48 @@ def _cuda_candidates(ref, query, count, exclude_self, ref_spread=None):
         yield start, q, result.cpu().numpy()
 
 
+
+def _cuda_candidates_dual(ref, query, count, exclude_self, ref_spread):
+    """Extract raw-Euclidean and spread-corrected shortlists from one GEMM per tile."""
+    import torch
+
+    norm = np.einsum("ij,ij->i", ref, ref)
+    rows = max(1, _TILE_BYTES // (8 * (len(ref) + 2 * 3 * count)))
+    x = torch.as_tensor(ref, device="cuda")
+    bias = torch.as_tensor(norm, device="cuda")[None, :]
+    sp_t = torch.as_tensor(ref_spread, device="cuda")[None, :]
+    block = max(1, _TILE_BYTES // (8 * (ref.shape[1] + 2 * 3 * count)))
+    for start in range(0, len(query), block):
+        q = query[start:start + block]
+        batch = torch.as_tensor(q, device="cuda")
+        res_sp = torch.empty((len(q), count), dtype=torch.int32, device="cuda")
+        res_raw = torch.empty((len(q), count), dtype=torch.int32, device="cuda")
+        for offset in range(0, len(q), rows):
+            b = batch[offset:offset + rows]
+            s = torch.addmm(bias, b, x.T, alpha=-2.0)
+            if exclude_self:
+                s.diagonal(start + offset).fill_(float("inf"))
+            out_raw = res_raw[offset:offset + len(b)]
+            out_sp = res_sp[offset:offset + len(b)]
+            if count == 2:
+                first = s.argmin(dim=1)
+                out_raw[:, 0] = first
+                saved = s.gather(1, first[:, None])
+                s.scatter_(1, first[:, None], float("inf"))
+                out_raw[:, 1] = s.argmin(dim=1)
+                s.scatter_(1, first[:, None], saved)
+                s.add_(sp_t)
+                first_sp = s.argmin(dim=1)
+                out_sp[:, 0] = first_sp
+                s.scatter_(1, first_sp[:, None], float("inf"))
+                out_sp[:, 1] = s.argmin(dim=1)
+            else:
+                out_raw[:] = s.topk(count, dim=1, largest=False, sorted=False).indices
+                s.add_(sp_t)
+                out_sp[:] = s.topk(count, dim=1, largest=False, sorted=False).indices
+            del s
+        yield start, q, res_sp.cpu().numpy(), res_raw.cpu().numpy()
+
 @njit(cache=True, nogil=True)
 def _sift(row, i, end):
     key = row[i]
@@ -220,9 +361,7 @@ def _gather(ids, d2, order):
     return answer, dist
 
 
-def _ordered(ref, query, ids, ref_spread=None, query_spread=None):
-    has_spread = ref_spread is not None
-    empty = np.empty(0, np.float64)
+def _ordered_chunk(ref, query, ids, ref_spread, query_spread, has_spread, empty):
     d2 = _direct(
         ref,
         query,
@@ -232,6 +371,32 @@ def _ordered(ref, query, ids, ref_spread=None, query_spread=None):
         has_spread,
     )
     return _gather(ids, d2, np.argsort(d2, axis=1))
+
+
+def _ordered(ref, query, ids, ref_spread=None, query_spread=None):
+    has_spread = ref_spread is not None
+    empty = np.empty(0, np.float64)
+    n = len(query)
+    # Scale thread count by FLOPs so tiny k=2 Voronoi reranks stay overhead-free
+    # while large kNN reranks saturate threads without vstack copies.
+    work = n * ids.shape[1] * ref.shape[1]
+    workers = min(get_num_threads(), work // (128 * 128 * 64))
+    if workers <= 1:
+        return _ordered_chunk(ref, query, ids, ref_spread, query_spread, has_spread, empty)
+    out_ids = np.empty_like(ids)
+    out_d2 = np.empty(ids.shape, np.float64)
+    step = (n + workers - 1) // workers
+    slices = [slice(lo, min(lo + step, n)) for lo in range(0, n, step)]
+
+    def run(sl):
+        q_sp = query_spread[sl] if has_spread else None
+        oi, od = _ordered_chunk(ref, query[sl], ids[sl], ref_spread, q_sp, has_spread, empty)
+        out_ids[sl] = oi
+        out_d2[sl] = od
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(run, slices))
+    return out_ids, out_d2
 
 
 def _rank(ref, query, k, device, exclude_self, spread=None):
@@ -276,6 +441,58 @@ def _rank(ref, query, k, device, exclude_self, spread=None):
         dist[target] = np.sqrt(dd[:, :k])
     return idx, dist
 
+
+
+def _rank_dual(ref, query, k, device, exclude_self, spread):
+    ref = np.ascontiguousarray(ref, dtype=np.float64)
+    query = np.ascontiguousarray(query, dtype=np.float64)
+    ref_spread = np.ascontiguousarray(spread, dtype=np.float64)
+    available = len(ref) - int(exclude_self)
+    if not 1 <= k <= available:
+        raise ValueError(f"Expected 1 to {available} neighbours, got {k}.")
+    idx_sp = np.empty((len(query), k), dtype=np.int32)
+    dist_sp = np.empty((len(query), k), dtype=np.float64)
+    idx_raw = np.empty((len(query), k), dtype=np.int32)
+    dist_raw = np.empty((len(query), k), dtype=np.float64)
+    if device == "cpu":
+        omit = np.arange(len(query)) if exclude_self else np.full(len(query), -1)
+        for start, part, ids_sp, ids_raw in _cpu_candidates_dual(ref, query, k, omit, ref_spread):
+            rows = slice(start, start + len(part))
+            q_sp = ref_spread[rows]
+            idx_sp[rows], dist_sp[rows] = _ordered(ref, part, ids_sp, ref_spread, q_sp)
+            idx_raw[rows], dist_raw[rows] = _ordered(ref, part, ids_raw, None, None)
+        np.sqrt(dist_sp, out=dist_sp)
+        np.sqrt(dist_raw, out=dist_raw)
+        return (idx_sp, dist_sp), (idx_raw, dist_raw)
+
+    gamma = (ref.shape[1] + 4) * np.finfo(np.float64).eps
+    extra = min(k + 1, available)
+    for start, block, ids_sp, ids_raw in _cuda_candidates_dual(ref, query, extra, exclude_self, ref_spread):
+        target = slice(start, start + len(block))
+        q_sp = ref_spread[target]
+        ii_sp, dd_sp = _ordered(ref, block, ids_sp, ref_spread, q_sp)
+        ii_raw, dd_raw = _ordered(ref, block, ids_raw, None, None)
+        if extra > k:
+            b_norm = 2.0 * np.linalg.norm(block, axis=1)
+            bound_sp = b_norm + np.sqrt(dd_sp[:, -1])
+            unc_sp = np.flatnonzero(dd_sp[:, -1] - dd_sp[:, -2] <= 4 * gamma * bound_sp**2)
+            if len(unc_sp):
+                omit = start + unc_sp if exclude_self else np.full(len(unc_sp), -1)
+                for lo, part, exact in _cpu_candidates(ref, block[unc_sp], k, omit, ref_spread=ref_spread):
+                    rows = unc_sp[lo:lo + len(part)]
+                    ii_sp[rows, :k], dd_sp[rows, :k] = _ordered(ref, part, exact, ref_spread, q_sp[rows])
+            bound_raw = b_norm + np.sqrt(dd_raw[:, -1])
+            unc_raw = np.flatnonzero(dd_raw[:, -1] - dd_raw[:, -2] <= 4 * gamma * bound_raw**2)
+            if len(unc_raw):
+                omit = start + unc_raw if exclude_self else np.full(len(unc_raw), -1)
+                for lo, part, exact in _cpu_candidates(ref, block[unc_raw], k, omit, ref_spread=None):
+                    rows = unc_raw[lo:lo + len(part)]
+                    ii_raw[rows, :k], dd_raw[rows, :k] = _ordered(ref, part, exact, None, None)
+        idx_sp[target] = ii_sp[:, :k]
+        dist_sp[target] = np.sqrt(dd_sp[:, :k])
+        idx_raw[target] = ii_raw[:, :k]
+        dist_raw[target] = np.sqrt(dd_raw[:, :k])
+    return (idx_sp, dist_sp), (idx_raw, dist_raw)
 
 @njit(cache=True, nogil=True)
 def _nearest_box(boxes, low, high, witness, ids, query):
@@ -368,3 +585,12 @@ def query_knn(X_ref, X_query, k: int, device: str = "auto"):
 def compute_knn(X, k: int, device: str = "auto", spread=None):
     """Leave the query itself out, not other rows with identical coordinates."""
     return _rank(X, X, k, resolve_device(device), True, spread=spread)
+
+
+def compute_knn_dual(X, k: int, device: str = "auto", spread=None):
+    """Compute spread-corrected and raw-Euclidean self-kNN in one distance pass."""
+    dev = resolve_device(device)
+    if spread is None:
+        res = _rank(X, X, k, dev, True, spread=None)
+        return res, res
+    return _rank_dual(X, X, k, dev, True, spread)

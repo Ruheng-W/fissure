@@ -230,11 +230,6 @@ def _fine_hierarchy_full(z_cand, merges, sites, count):
     return cand_ref, joins, ordered_margins, centres
 
 
-def _fine_hierarchy(z_cand, merges, sites, count):
-    cand_ref, joins, _, _ = _fine_hierarchy_full(z_cand, merges, sites, count)
-    return cand_ref, joins
-
-
 def _hierarchy(w, z, sites, count):
     """Join reported leaves by normalized contact, then by Ward.
 
@@ -1003,6 +998,10 @@ class Fissure:
             self._cc_labels_ref = None
             self._cc_leaf_maps = None
             self._cc_cand_maps = None
+            self._leaf_mass_ = np.array([float(n_obs)], dtype=np.float64)
+            self._leaf_centres_raw_ = np.empty((1, 0), dtype=np.float64)
+            self._cand_centres_raw_ = np.empty((1, 0), dtype=np.float64)
+            self._join_scores_ = np.empty(0, dtype=np.float64)
             return self
         self._children = None
         self._cc_labels_ref = None
@@ -1307,9 +1306,6 @@ class Fissure:
 
             sel = selectors.DefaultSelector()
 
-            def _ensure_workers():
-                return
-
             for c in schedule:
                 if w_socks:
                     while not idle:
@@ -1329,7 +1325,6 @@ class Fissure:
                     else:
                         payload = ("direct", sub)
                     del sub
-                    _ensure_workers()
                     ws = idle.popleft()
                     _send_frame(
                         ws,
@@ -1460,7 +1455,6 @@ class Fissure:
                         frozen_knn,
                         eigenvalues,
                     )
-                    _ensure_workers()
                     ws = idle.popleft()
                     _send_frame(
                         ws,
@@ -1488,7 +1482,6 @@ class Fissure:
             while in_flight:
                 _recv_ready()
 
-            _ensure_workers()
             for ws in w_socks:
                 ws.close()
             w_socks.clear()
