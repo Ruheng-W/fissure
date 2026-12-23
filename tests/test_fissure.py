@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 from sklearn.metrics import adjusted_rand_score, roc_auc_score
@@ -1489,3 +1491,137 @@ def test_v0110_highd_1152_thin_factor_exactness_and_memory():
     ]).astype(np.float32)
     m = Fissure(device="cpu").fit(X_hi)
     assert m.n_clusters_ == 2
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not (hasattr(os, "fork") and hasattr(os, "killpg")),
+    reason="POSIX fork/process-group pool lifecycle test",
+)
+def test_parallel_pool_abort_kills_busy_workers_without_hang(monkeypatch):
+    import pickle, signal, time
+    from pathlib import Path
+    from fissure import _core
+
+    def _alive(pids):
+        out = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            sp = Path(f"/proc/{pid}/stat")
+            if not (sp.exists() and sp.read_text().rsplit(")", 1)[1].split()[0] == "Z"):
+                out.append(pid)
+        return out
+
+    def _pg_alive(pgid):
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    rng = np.random.default_rng(1501)
+    X_warm = np.vstack([rng.normal(0.0, 1.0, (4500, 8)), rng.normal([1000.0] + [0.0] * 7, 1.0, (4500, 8))]).astype(np.float32)
+    X_slow = np.vstack([rng.normal(0.0, 1.0, (24000, 32)), rng.normal([1000.0] + [0.0] * 31, 1.0, (24000, 32))])
+    m_ser = Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
+    orig_send = _core._send_frame
+
+    for mode, expected_exc in (("interrupt", KeyboardInterrupt), ("worker_error", ValueError)):
+        _core._shutdown_pool_client()
+        Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+        pool_pid = _core._POOL_CLIENT._proc.pid
+        isolated = os.getpgid(pool_pid) == pool_pid
+        cpath = Path(f"/proc/{pool_pid}/task/{pool_pid}/children")
+        wpids, t0, sent, prev_h = [], [0.0], [0], signal.getsignal(signal.SIGALRM)
+
+        def _on_alarm(signum, frame):
+            wpids.extend(int(t) for t in cpath.read_text().split()) if cpath.exists() else None
+            t0[0] = time.monotonic()
+            raise KeyboardInterrupt("busy-worker interrupt")
+
+        def _wrapped(sock, data):
+            sent[0] += 1
+            if sent[0] == 3 and mode == "worker_error":
+                wpids.extend(int(t) for t in cpath.read_text().split()) if cpath.exists() else None
+                t0[0] = time.monotonic()
+                return orig_send(sock, pickle.dumps((1, "cpu", ("bad",)), protocol=pickle.HIGHEST_PROTOCOL))
+            out = orig_send(sock, data)
+            if sent[0] == 3:
+                signal.setitimer(signal.ITIMER_REAL, 0.25)
+            return out
+
+        if mode == "interrupt":
+            signal.signal(signal.SIGALRM, _on_alarm)
+        monkeypatch.setattr(_core, "_send_frame", _wrapped)
+        try:
+            with pytest.raises(expected_exc):
+                Fissure(device="cpu")._fit_impl(X_slow, _allow_parallel=True)
+            dt = time.monotonic() - t0[0]
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_h)
+            monkeypatch.setattr(_core, "_send_frame", orig_send)
+        deadline = time.monotonic() + 1.0
+        while (_alive(wpids) or (isolated and _pg_alive(pool_pid))) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        rem = _alive(wpids)
+        for pid in rem:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        assert dt < 1.0 and not rem and isolated and not _pg_alive(pool_pid), f"{mode}: dt={dt:.2f}s orphans={rem} isolated={isolated}"
+
+    assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+    _core._shutdown_pool_client()
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "fork"), reason="POSIX fork pool lifecycle test")
+def test_parallel_pool_fork_safety():
+    import signal, time
+    from fissure import _core
+
+    rng = np.random.default_rng(1502)
+    X_warm = np.vstack([rng.normal(0.0, 1.0, (4500, 8)), rng.normal([1000.0] + [0.0] * 7, 1.0, (4500, 8))]).astype(np.float32)
+    m_ser = Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
+    _core._shutdown_pool_client()
+    Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+    child = os.fork()
+    if child == 0:
+        time.sleep(7.0)
+        os._exit(0)
+    try:
+        t0 = time.monotonic()
+        _core._shutdown_pool_client()
+        dt = time.monotonic() - t0
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except OSError:
+            pass
+        os.waitpid(child, 0)
+    assert dt < 1.5, f"Parent pool shutdown hung {dt:.2f}s while forked child was alive"
+
+    Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+    parent_client, parent_proc = _core._POOL_CLIENT, _core._POOL_CLIENT._proc
+    _core._POOL_LOCK.acquire()
+    try:
+        child2 = os.fork()
+        if child2 == 0:
+            try:
+                assert _core._POOL_CLIENT is None
+                parent_client.close(force=True)
+                assert _core._POOL_LOCK.acquire(blocking=False)
+                _core._POOL_LOCK.release()
+                assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+                _core._shutdown_pool_client()
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+    finally:
+        _core._POOL_LOCK.release()
+    _, status = os.waitpid(child2, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 and parent_proc.poll() is None
+    assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+    _core._shutdown_pool_client()

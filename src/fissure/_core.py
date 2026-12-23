@@ -11,6 +11,7 @@ import operator
 import os
 import pickle
 import selectors
+import signal
 import socket
 import struct
 import subprocess
@@ -627,6 +628,7 @@ class _CCPoolClient:
                 env=env,
                 pass_fds=(cs.fileno(),),
                 close_fds=True,
+                start_new_session=True,
             )
         except BaseException:
             ps.close()
@@ -639,7 +641,7 @@ class _CCPoolClient:
         return ps
 
     def close(self, *, force: bool = False) -> None:
-        sock, proc = self._sock, self._proc
+        sock, proc, owner_pid = self._sock, self._proc, self._pid
         self._sock = None
         self._proc = None
         if sock is not None:
@@ -647,19 +649,31 @@ class _CCPoolClient:
                 sock.close()
             except OSError:
                 pass
-        if proc is not None:
-            if force:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        if proc is None or owner_pid != os.getpid():
+            return
+        if force:
+            _kill_proc_group(proc)
+            proc.wait()
+        else:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                _kill_proc_group(proc)
                 proc.wait()
-            else:
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+
+
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    if proc.returncode is not None:
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _shutdown_pool_client() -> None:
@@ -670,7 +684,18 @@ def _shutdown_pool_client() -> None:
         client.close()
 
 
+def _reset_pool_after_fork() -> None:
+    global _POOL_CLIENT, _POOL_LOCK
+    client = _POOL_CLIENT
+    _POOL_CLIENT = None
+    if client is not None:
+        client.close()
+    _POOL_LOCK = threading.Lock()
+
+
 atexit.register(_shutdown_pool_client)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_after_fork)
 
 
 def _acquire_pool_client() -> Optional[_CCPoolClient]:
@@ -1271,11 +1296,11 @@ class Fissure:
                 sock = client._ensure_started()
                 sock.settimeout(_POOL_HANDSHAKE_TIMEOUT)
                 try:
+                    batch_open = True
                     _send_frame(
                         sock,
                         pickle.dumps(("open", workers, threads_per_worker), protocol=pickle.HIGHEST_PROTOCOL),
                     )
-                    batch_open = True
                     msg, fds, _, _ = socket.recv_fds(sock, 1, workers)
                 finally:
                     try:
@@ -1488,7 +1513,7 @@ class Fissure:
             ack = _recv_frame(sock)
             batch_open = False
             if ack != b"CLOSED":
-                client.close()
+                client.close(force=True)
         except BaseException:
             for ws in w_socks:
                 try:
@@ -1497,7 +1522,7 @@ class Fissure:
                     pass
             w_socks.clear()
             if batch_open and client is not None:
-                client.close()
+                client.close(force=True)
             raise
         finally:
             if sel is not None:
