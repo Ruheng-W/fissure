@@ -1274,3 +1274,43 @@ def test_v0100_zero_kde_chord_overlap_and_adjusted_scale_distance():
     adj = _adjusted_scale_distance(m_l, m_r, av, bv, d, 6.0)
     assert adj < raw
     assert _adjusted_scale_distance(m_l, m_r, av, bv, -d, 6.0) == raw
+
+
+@pytest.mark.parametrize("failure", [ValueError, KeyboardInterrupt])
+def test_failed_refit_preserves_multi_component_predictor(monkeypatch, failure):
+    """A refit that raises leaves the previous disconnected-component model fully usable."""
+    from fissure import _core
+
+    rng = np.random.default_rng(0)
+    centers = np.zeros((4, 5))
+    centers[[1, 3], 0] = 5.0
+    centers[2:, 1] = 2000.0
+    X = np.vstack([rng.normal(c, 1.0, size=(300, 5)) for c in centers])
+    model = Fissure(device="cpu").fit(X)
+    assert model.stats_["n_components"] == 2 and model.n_clusters_ == 4
+    labels, (proba, novelty) = model.predict(X), model.predict_proba(X)
+    cut = model.predict(X, n_clusters=3)
+    assert np.array_equal(labels, model.labels_)
+
+    bad = X[:600].copy()
+    if failure is ValueError:
+        bad[0, 0] = np.nan
+    else:
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(_core, "graph", interrupt)
+    with pytest.raises(failure):
+        model.fit(bad)
+    monkeypatch.undo()
+
+    after_proba, after_novelty = model.predict_proba(X)
+    assert np.array_equal(model.predict(X), labels)
+    assert np.array_equal(after_proba, proba)
+    assert np.array_equal(after_novelty, novelty)
+    assert np.array_equal(model.predict(X, n_clusters=3), cut)
+
+    model.fit(X[:600])
+    fresh = Fissure(device="cpu").fit(X[:600])
+    assert "n_components" not in model.stats_
+    assert np.array_equal(model.predict(X), fresh.predict(X))

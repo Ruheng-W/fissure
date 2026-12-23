@@ -1003,10 +1003,6 @@ class Fissure:
             self._cand_centres_raw_ = np.empty((1, 0), dtype=np.float64)
             self._join_scores_ = np.empty(0, dtype=np.float64)
             return self
-        self._children = None
-        self._cc_labels_ref = None
-        self._cc_leaf_maps = None
-        self._cc_cand_maps = None
 
         dev = resolve_device(self.device)
         x = Rows(array)
@@ -1179,6 +1175,10 @@ class Fissure:
         self._cand_margins_ = cand_margins
         self._rho_ref, self._tau2_ref = rho, tau
         self._k_ref = width
+        self._children = None
+        self._cc_labels_ref = None
+        self._cc_leaf_maps = None
+        self._cc_cand_maps = None
         self._leaf_mass_ = leaf_mass
         self._leaf_centres_raw_ = leaf_centres_raw
         self._cand_centres_raw_ = cand_centres_raw
