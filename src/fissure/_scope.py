@@ -149,23 +149,23 @@ def contacts(sites, device, dimension, shell_width, spread=None):
     # reference width, Euclidean distances and serialization contract exactly
     # so query distances (measured without within-site spread) match frozen radii.
     if spread is None:
-        idx, dist = compute_knn(sites, capacity, device, spread=None)
+        idx, dist = compute_knn(sites, capacity, device, spread=None, isotropic_ties=True)
         width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
         graph_width = math.ceil(width.max())
         prediction = math.ceil(shell_width(dist, pilot, dimension)[0])
         needed = max(prediction, graph_width)
         if needed > capacity:
-            idx, dist = compute_knn(sites, needed, device, spread=None)
+            idx, dist = compute_knn(sites, needed, device, spread=None, isotropic_ties=True)
         frozen = dist[:, :prediction].copy()
     else:
-        (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread)
+        (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread, isotropic_ties=True)
         width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
         graph_width = math.ceil(width.max())
         if graph_width > capacity:
-            idx, dist = compute_knn(sites, graph_width, device, spread=spread)
+            idx, dist = compute_knn(sites, graph_width, device, spread=spread, isotropic_ties=True)
         prediction = math.ceil(shell_width(raw_dist, pilot, dimension)[0])
         if prediction > capacity:
-            _, raw_dist = compute_knn(sites, prediction, device, spread=None)
+            _, raw_dist = compute_knn(sites, prediction, device, spread=None, isotropic_ties=True)
         frozen = raw_dist[:, :prediction].copy()
     return (np.ascontiguousarray(idx[:, :graph_width]), dist[:, :graph_width],
             width, population, inverse, state, frozen)

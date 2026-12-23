@@ -79,8 +79,9 @@ def _shared(idx, kernel):
 def _jumps(x, ip, ids, weights, count):
     n = len(x)
     variance = np.zeros(n)
-    elapsed = 0.0
-    biased = 0.0
+    deg_arr = np.zeros(n)
+    ratio = np.ones(n)
+    active = 0
     for i in range(n):
         degree = 0.0
         fourth = 0.0
@@ -94,15 +95,40 @@ def _jumps(x, ip, ids, weights, count):
             degree += weights[p]
             variance[i] += weights[p] * d2
             fourth += weights[p] * d2 * d2
-        elapsed += variance[i]
-        variance[i] /= degree
-        if variance[i] > 0.0:
-            biased += fourth / variance[i]
-    # In a clock that advances by squared displacement, an observed jump
-    # is length-biased by d². Its mean duration relative to the local
-    # mean is E[d⁴ / V_i] / E[d²], V_i = E[d² | i]. Coincident sites
-    # contribute no time to either expectation.
-    return variance, biased / elapsed if elapsed else 1.0
+        elapsed_i = variance[i]
+        if degree > 0.0:
+            variance[i] = elapsed_i / degree
+        if elapsed_i > 0.0 and variance[i] > 0.0:
+            r = (fourth / variance[i]) / elapsed_i
+            ratio[active] = r if r > 1.0 else 1.0
+            deg_arr[active] = elapsed_i
+            active += 1
+    # In a clock that advances by squared displacement, a site's length-biased
+    # jump duration relative to its local mean is E[d⁴ | i] / E[d² | i]² >= 1.
+    # Take the exact tie-invariant elapsed-time-weighted median across active sites
+    # so a sparse starburst tip cannot inflate the global clock by orders of magnitude.
+    if active == 0:
+        return variance, 1.0
+    order = np.argsort(ratio[:active])
+    total = 0.0
+    for t in range(active):
+        total += deg_arr[order[t]]
+    half = 0.5 * total
+    acc = 0.0
+    lo = ratio[order[active - 1]]
+    for t in range(active):
+        acc += deg_arr[order[t]]
+        if acc >= half:
+            lo = ratio[order[t]]
+            break
+    acc = 0.0
+    hi = ratio[order[0]]
+    for t in range(active - 1, -1, -1):
+        acc += deg_arr[order[t]]
+        if acc >= half:
+            hi = ratio[order[t]]
+            break
+    return variance, 0.5 * (lo + hi)
 
 
 def _contacts(x, device, dimension, spread=None):

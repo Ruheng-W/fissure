@@ -20,34 +20,112 @@ from ._support import tiles
 class _Moments:
     count: int
     mean: np.ndarray
-    scatter: np.ndarray
+    scatter: np.ndarray | None
     # A weighted contrast of these rows of the proposal table has exactly
     # the mean displacement of this block relative to another one.
     members: tuple = ()
     # Direct constructions with only second moments represent symmetric
     # residuals. Every observed block supplies its measured third moment.
     radial: np.ndarray | None = None
+    # Low-rank factor Z (r x d, r < d) with S = Z.T @ Z so total scatter
+    # storage across any partition stays strictly O(N * d), never O(k_0 * d^2).
+    factor: np.ndarray | None = None
 
     def __post_init__(self):
         if self.radial is None:
             self.radial = np.zeros_like(self.mean)
+        if self.factor is not None:
+            self._trace = float(np.sum(self.factor * self.factor)) if len(self.factor) else 0.0
+        else:
+            self._trace = float(np.trace(self.scatter))
+
+    def trace(self):
+        return self._trace
+
+    def to_dense(self):
+        if self.factor is None:
+            return self.scatter
+        if len(self.factor):
+            return self.factor.T @ self.factor
+        d = self.mean.size
+        return np.zeros((d, d), dtype=np.float64)
+
+    def matvec(self, vector):
+        if self.factor is None:
+            return self.scatter @ vector
+        if not len(self.factor):
+            return np.zeros_like(vector)
+        return self.factor.T @ (self.factor @ vector)
+
+    def quad(self, vector):
+        if self.factor is None:
+            return float(vector @ (self.scatter @ vector))
+        if not len(self.factor):
+            return 0.0
+        proj = self.factor @ vector
+        return float(proj @ proj)
+
+    def inner(self, other):
+        if self.factor is None and other.factor is None:
+            return float(np.sum(self.scatter * other.scatter))
+        if self.factor is not None and other.factor is not None:
+            if not len(self.factor) or not len(other.factor):
+                return 0.0
+            gram = self.factor @ other.factor.T
+            return float(np.sum(gram * gram))
+        fact, dense = (self.factor, other.scatter) if self.factor is not None else (other.factor, self.scatter)
+        if not len(fact):
+            return 0.0
+        return float(np.sum((fact @ dense) * fact))
+
+    def gram(self, axes):
+        if self.factor is None:
+            return axes @ self.scatter @ axes.T
+        if not len(self.factor):
+            return np.zeros((len(axes), len(axes)), dtype=np.float64)
+        proj = axes @ self.factor.T
+        return proj @ proj.T
 
     def _shift_radial(self, center):
         delta = self.mean - center
-        offset = self.scatter.trace() + self.count * (delta @ delta)
-        return self.radial + 2.0 * (self.scatter @ delta) + offset * delta
+        offset = self._trace + self.count * (delta @ delta)
+        return self.radial + 2.0 * self.matvec(delta) + offset * delta
 
     def join(self, other):
         n = self.count + other.count
         weight = other.count / n
         change = other.mean - self.mean
         mean = self.mean + weight * change
+        radial = self._shift_radial(mean) + other._shift_radial(mean)
+        d = self.mean.size
+        if (
+            self.factor is not None
+            and other.factor is not None
+            and len(self.factor) + len(other.factor) + 1 < d
+        ):
+            bridge = math.sqrt(self.count * weight) * change
+            pieces = [p for p in (self.factor, other.factor) if len(p)]
+            pieces.append(bridge[None, :])
+            return _Moments(
+                n,
+                mean,
+                None,
+                self.members + other.members,
+                radial,
+                factor=np.vstack(pieces),
+            )
+        dense = self.scatter.copy() if self.factor is None else self.to_dense()
+        if other.factor is None:
+            dense += other.scatter
+        elif len(other.factor):
+            dense += other.factor.T @ other.factor
+        dense += (self.count * weight) * np.outer(change, change)
         return _Moments(
             n,
             mean,
-            self.scatter + other.scatter + self.count * weight * np.outer(change, change),
+            dense,
             self.members + other.members,
-            self._shift_radial(mean) + other._shift_radial(mean),
+            radial,
         )
 
 
@@ -74,16 +152,14 @@ def _block_scale_ridge(block, variance, other, delta):
     axis /= norm
     error = d_n - float(axis @ d_n) * axis
     error -= float(axis @ error) * axis
-    scatter = block.scatter * (inv2 / block.count)
-    sampling = (
-        block.scatter * (inv2 / (block.count * block.count))
-        + other.scatter * (inv2 / (other.count * other.count))
-    )
-    transverse = scatter - np.outer(axis, axis @ scatter)
-    transverse -= np.outer(transverse @ axis, axis)
-    risk = float(error @ error) * max(0.0, float(np.trace(transverse)))
-    uncertainty = float(np.sum(scatter * sampling))
-    axial = max(0.0, float(d_n @ (scatter @ d_n)))
+    c_b = inv2 / block.count
+    c_b2 = inv2 / (block.count * block.count)
+    c_o2 = inv2 / (other.count * other.count)
+    # Exact algebraic identity for unit axis: tr((I - aa^T) S (I - aa^T)) = tr(S) - a^T S a.
+    transverse_trace = c_b * (block.trace() - block.quad(axis))
+    risk = float(error @ error) * max(0.0, transverse_trace)
+    uncertainty = c_b * (c_b2 * block.inner(block) + c_o2 * block.inner(other))
+    axial = max(0.0, c_b * block.quad(d_n))
     total = axial + uncertainty + risk
     if not math.isfinite(total) or total <= 0.0:
         return 0.0, 0.0
@@ -102,28 +178,37 @@ def _block_scale_ridge(block, variance, other, delta):
 
 
 def _chord_overlap(left, right, delta):
-    """Zero-KDE inverse 1D Fisher F-ratio along delta in [0, 1] from block second moments."""
-    d2 = float(delta @ delta)
-    if not math.isfinite(d2) or d2 <= 0.0 or left.mean.size == 0:
+    """Exact 1D Gaussian-split excess likelihood ratio exp(-2 * max(0, F_1D - 2/(pi - 2))) in [0, 1]."""
+    if left.mean.size == 0:
         return 1.0
-    dn = math.sqrt(d2)
-    if not math.isfinite(dn) or dn <= 0.0:
+    step = float(np.max(np.abs(delta)))
+    if not math.isfinite(step) or step <= 0.0:
         return 1.0
-    axis = delta / dn
-    s2_l = max(0.0, float(axis @ (left.scatter @ axis)) / left.count)
-    s2_r = max(0.0, float(axis @ (right.scatter @ axis)) / right.count)
+    scaled = delta / step
+    s_norm = float(np.linalg.norm(scaled))
+    if not math.isfinite(s_norm) or s_norm <= 0.0:
+        return 1.0
+    axis = scaled / s_norm
+    s2_l = max(0.0, left.quad(axis) / left.count)
+    s2_r = max(0.0, right.quad(axis) / right.count)
     total_n = left.count + right.count
     p_l = left.count / total_n
     p_r = right.count / total_n
-    within = p_l * s2_l + p_r * s2_r
-    between = p_l * p_r * d2
+    inv_step = 1.0 / step
+    within = (p_l * s2_l + p_r * s2_r) * (inv_step * inv_step)
+    between = p_l * p_r * (s_norm * s_norm)
     if not math.isfinite(within) or not math.isfinite(between) or between <= 0.0:
         return 1.0
-    return min(1.0, within / between)
-
+    if within <= 0.0:
+        return 0.0
+    f_1d = between / within
+    f_gauss = 2.0 / (math.pi - 2.0)
+    if f_1d <= f_gauss:
+        return 1.0
+    return math.exp(-2.0 * (f_1d - f_gauss))
 
 def _adjusted_scale_distance(left, right, av, bv, delta, rank):
-    """Conjugate residualization & variance inflation weighted by squared inverse 1D Fisher ratio."""
+    """Conjugate residualization & variance inflation weighted by 1D Gaussian-split excess likelihood ratio."""
     if not math.isfinite(av) or not math.isfinite(bv) or av <= 0.0 or bv <= 0.0 or left.mean.size == 0:
         return 0.0
     shape = _scale_distance(av, bv, left.count, right.count, rank)
@@ -132,14 +217,14 @@ def _adjusted_scale_distance(left, right, av, bv, delta, rank):
     log_gap = math.log(av / bv)
     if not math.isfinite(log_gap) or log_gap == 0.0:
         return shape
-    inv_f = _chord_overlap(left, right, delta)
-    if inv_f <= 0.0:
+    overlap = _chord_overlap(left, right, delta)
+    if overlap <= 0.0:
         return shape
     g_l, dh_l = _block_scale_ridge(left, av, right, delta)
     g_r, dh_r = _block_scale_ridge(right, bv, left, delta)
     f_l = min(1.0, dh_l / log_gap) if dh_l * log_gap > 0.0 else 0.0
     f_r = min(1.0, dh_r / log_gap) if dh_r * log_gap > 0.0 else 0.0
-    c_m = 0.5 * rank * (inv_f * inv_f)
+    c_m = 0.5 * rank * overlap
     s_l = c_m * g_l * f_l
     s_r = c_m * g_r * f_r
     prec = s_l + s_r
@@ -239,7 +324,7 @@ def _scale_field(parts, prior):
     additive constant (including choice of input units) projects out.
     """
     counts = np.array([part.count for part in parts])
-    scales = np.array([part.scatter.trace() + prior for part in parts]) / counts
+    scales = np.array([part.trace() + prior for part in parts]) / counts
     field = np.log(scales)
     field -= np.average(field, weights=counts)
     return np.sqrt(counts) * field
@@ -326,19 +411,29 @@ class _Background:
             remainder = contrast - self.directions @ projection
             unexplained = remainder @ remainder
 
-        scatter = left.scatter + right.scatter
-        d = len(scatter)
-        scatter.flat[:: d + 1] += 2.0 * self.variance / d
-        pair_scatter = scatter.copy()
-        trace = scatter.trace()
+        d = left.mean.size
+        iso = 2.0 * self.variance / d
+        if left.factor is None and right.factor is None:
+            scatter = left.scatter + right.scatter
+            scatter.flat[:: d + 1] += iso
+            pair_scatter = scatter.copy()
+            trace = scatter.trace()
+            square = np.sum(scatter * scatter)
+            # The orthogonal decomposition W = tr(W) I/d + W° gives the
+            # fractions of squared scatter explained by radial and directional
+            # variation. Charge only the latter to the other chart directions.
+            scatter.flat[:: d + 1] -= trace / d
+            directional = np.sum(scatter * scatter) / square
+        else:
+            pair_scatter = None
+            tr0 = left.trace() + right.trace()
+            trace = tr0 + 2.0 * self.variance
+            s0_sq = left.inner(left) + right.inner(right) + 2.0 * left.inner(right)
+            square = s0_sq + 2.0 * iso * tr0 + (iso * iso) * d
+            # (S_0 + iso*I) - ((tr0 + d*iso)/d)*I = S_0 - (tr0/d)*I identically.
+            directional = max(0.0, s0_sq - (tr0 * tr0) / d) / square
         variance = trace / ((a + b) * self.rank)
-        square = np.sum(scatter * scatter)
         spherical = trace**2 / (d * square)
-        # The orthogonal decomposition W = tr(W) I/d + W° gives the
-        # fractions of squared scatter explained by radial and directional
-        # variation. Charge only the latter to the other chart directions.
-        scatter.flat[:: d + 1] -= trace / d
-        directional = np.sum(scatter * scatter) / square
         ratio = self.power / (variance + directional * self.power)
         loss = directional * ratio
         kept = variance / (variance + directional * self.power)
@@ -382,7 +477,44 @@ class _Background:
         # Evaluate energy-memory persistence using the current merged pair's
         # own normalized scatter (rather than stale pre-merge proposal scatter).
         pair_rank = trace**2 / square
-        shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
+        if pair_scatter is not None:
+            shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
+        elif left.factor is not None and right.factor is not None:
+            # Exact low-rank _shape_moments without materializing a (d, d) matrix:
+            # decompose Z = Z_par + Z_perp against self.axes so every remainder
+            # contribution is a sum of non-negative terms (zero cancellation).
+            axes = self.axes
+            inv_tr = 1.0 / trace
+            a_iso = iso * inv_tr
+            shape = (left.gram(axes) + right.gram(axes)) * inv_tr
+            shape.flat[:: len(axes) + 1] += a_iso
+            anisotropy = directional * (square * inv_tr * inv_tr)
+            off = rem_mass = 0.0
+            if len(axes) < d:
+                pieces = [p for p in (left.factor, right.factor) if len(p)]
+                rem_d = d - len(axes)
+                if pieces:
+                    z_mat = np.vstack(pieces) * math.sqrt(inv_tr)
+                    z_par_c = z_mat @ axes.T
+                    z_perp = z_mat - z_par_c @ axes
+                    g_perp = z_perp @ z_perp.T
+                    tr_perp = float(np.trace(g_perp))
+                    g_par = z_par_c @ z_par_c.T
+                    off = (
+                        float(np.sum(g_perp * g_perp))
+                        + 2.0 * a_iso * tr_perp
+                        + (a_iso * a_iso) * rem_d
+                        + 2.0 * float(np.sum(g_perp * g_par))
+                    )
+                    rem_mass = tr_perp + a_iso * rem_d
+                else:
+                    off = (a_iso * a_iso) * rem_d
+                    rem_mass = a_iso * rem_d
+            radial_off = anisotropy + rem_mass / d
+        else:
+            pair_scatter = left.to_dense() + right.to_dense()
+            pair_scatter.flat[:: d + 1] += iso
+            shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
         update = np.sqrt(kept * loss / denominator) * projection
         response = kept[:, None] * shape + np.outer(update, update @ shape)
         first = np.sum(response * shape)
@@ -477,8 +609,8 @@ class _Background:
     def _overlap_terms(self, left, right, has_external=True):
         """Residual-independent terms of the shared-geometry log overlap."""
         mu0, log_noise = self._local_context(left, right, has_external)
-        av = (left.scatter.trace() + self.variance) / left.count
-        bv = (right.scatter.trace() + self.variance) / right.count
+        av = (left.trace() + self.variance) / left.count
+        bv = (right.trace() + self.variance) / right.count
         spread = av + bv
         d_left = left.mean - mu0
         d_right = right.mean - mu0
@@ -518,14 +650,104 @@ class _Background:
         return float(np.logaddexp(noise, max(resolved, chart)))
 
 
+def _sum_scatter(parts, d):
+    """Accumulate sum of block scatter matrices using O(d^2) scratch via chunked BLAS."""
+    total = np.zeros((d, d), dtype=np.float64)
+    buf = []
+    rows = 0
+    for part in parts:
+        if part.factor is None:
+            total += part.scatter
+        elif len(part.factor):
+            buf.append(part.factor)
+            rows += len(part.factor)
+            if rows >= d:
+                mat = np.vstack(buf)
+                total += mat.T @ mat
+                buf.clear()
+                rows = 0
+    if buf:
+        mat = np.vstack(buf)
+        total += mat.T @ mat
+    return total
+
+
+def _whitened_concentration(parts, whitening, radii, fourth, need_var):
+    """Compute per-block log radial excess (and optional Haar variance) without (k, d, d) storage."""
+    k = len(parts)
+    d = whitening.shape[0]
+    log_ratio = np.zeros(k, dtype=np.float64)
+    var = np.zeros(k, dtype=np.float64) if need_var else None
+
+    # Batch factored blocks into <= d-row chunks for peak BLAS3 throughput and O(d^2) scratch.
+    buf_idx = []
+    buf_f = []
+    buf_rows = 0
+
+    def flush_batch():
+        nonlocal buf_rows
+        if not buf_idx:
+            return
+        mat = np.vstack(buf_f) @ whitening
+        off = 0
+        for idx_b, f_b in zip(buf_idx, buf_f):
+            r_b = len(f_b)
+            sub = mat[off : off + r_b]
+            off += r_b
+            tot_r = radii[idx_b]
+            m_c = parts[idx_b].count
+            # Spectral identity: tr((R^T R)^p) == tr((R R^T)^p) for all p >= 1.
+            gram = (sub @ sub.T) / tot_r
+            t2 = float(np.sum(gram * gram))
+            expected = (1.0 + 2.0 * t2) * (m_c - 1) / (m_c + 1)
+            observed = m_c * fourth[idx_b] / (tot_r * tot_r)
+            log_ratio[idx_b] = math.log(observed / expected)
+            if need_var:
+                var[idx_b] = _haar_variance(gram, m_c - 1) / (expected * expected)
+        buf_idx.clear()
+        buf_f.clear()
+        buf_rows = 0
+
+    for i_b, part in enumerate(parts):
+        tot_r = radii[i_b]
+        if tot_r == 0.0:
+            continue
+        m_c = part.count
+        if part.factor is not None:
+            if len(part.factor):
+                buf_idx.append(i_b)
+                buf_f.append(part.factor)
+                buf_rows += len(part.factor)
+                if buf_rows >= d:
+                    flush_batch()
+            else:
+                expected = (m_c - 1) / (m_c + 1)
+                observed = m_c * fourth[i_b] / (tot_r * tot_r)
+                log_ratio[i_b] = math.log(observed / expected)
+        else:
+            sh = (whitening.T @ part.scatter @ whitening) / tot_r
+            expected = (1.0 + 2.0 * float(np.sum(sh * sh))) * (m_c - 1) / (m_c + 1)
+            observed = m_c * fourth[i_b] / (tot_r * tot_r)
+            log_ratio[i_b] = math.log(observed / expected)
+            if need_var:
+                var[i_b] = _haar_variance(sh, m_c - 1) / (expected * expected)
+    flush_batch()
+    return (log_ratio, var) if need_var else log_ratio
+
+
 def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
+    d = len(eigenvalues)
     parts = [None] * len(volume)
     for i, block in _blocks(x, labels, owner):
         mean = block.mean(axis=0)
         delta = block - mean
         radius2 = np.einsum("ij,ij->i", delta, delta)
         radial = delta.T @ (radius2 - radius2.mean())
-        part = _Moments(len(block), mean, delta.T @ delta, radial=radial)
+        if len(block) < d:
+            factor = delta if len(block) > 1 else np.empty((0, d), dtype=np.float64)
+            part = _Moments(len(block), mean, None, radial=radial, factor=factor)
+        else:
+            part = _Moments(len(block), mean, delta.T @ delta, radial=radial)
         parts[i] = part if parts[i] is None else parts[i].join(part)
     # One prior observation from the stationary quotient. Conditional on an
     # edge, draw one observation at each endpoint. Half their expected
@@ -533,13 +755,12 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
     # displacement energy. A remote population cannot inflate a local
     # scale just by translating away from all its neighbours.
     means = np.stack([part.mean for part in parts])
-    variance = np.asarray([part.scatter.trace() / part.count for part in parts])
+    variance = np.asarray([part.trace() / part.count for part in parts])
     i, j, weight = _edges(quotient)
     delta = means[i] - means[j]
     between = weight @ np.einsum("ij,ij->i", delta, delta)
     radius2 = (volume @ variance + 0.5 * between) / volume.sum()
-    d = len(eigenvalues)
-    within = sum(part.scatter for part in parts)
+    within = _sum_scatter(parts, d)
     within.flat[:: d + 1] += radius2 / d
     rank = within.trace()**2 / np.sum(within * within)
     spectrum = eigenvalues + radius2 / d
@@ -600,7 +821,7 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
     mod_parts = [None] * km
     for ci, mi in enumerate(mod_of_cand):
         mod_parts[mi] = parts[ci] if mod_parts[mi] is None else mod_parts[mi].join(parts[ci])
-    within_mod = sum(p.scatter for p in mod_parts)
+    within_mod = _sum_scatter(mod_parts, d)
     within_mod.flat[:: d + 1] += radius2 / d
 
     means_m = np.stack([p.mean for p in mod_parts])
@@ -612,25 +833,15 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
     scales_rad = np.hypot(1.0 / math.sqrt(len(x)), s_rad / math.sqrt(max(1, km - 1)))
     whitening_m = np.linalg.solve(factor_m.T, vt_rad.T / scales_rad)
 
-    log_ratio = np.zeros(km)
     radii_m = np.zeros(km)
     fourth_m = np.zeros(km)
-    sc_m = np.zeros((km, d, d))
     for mi, block in _blocks(x, z_mod, owner):
         residuals = (block - means_m[mi]) @ whitening_m
         r2 = np.einsum("ij,ij->i", residuals, residuals)
         radii_m[mi] += r2.sum()
         fourth_m[mi] += r2 @ r2
-        sc_m[mi] += residuals.T @ residuals
-    for mi, part in enumerate(mod_parts):
-        tot_r = radii_m[mi]
-        if tot_r == 0.0:
-            continue
-        m_c = part.count
-        sh = sc_m[mi] / tot_r
-        expected = (1.0 + 2.0 * float(np.sum(sh * sh))) * (m_c - 1) / (m_c + 1)
-        observed = m_c * fourth_m[mi] / (tot_r * tot_r)
-        log_ratio[mi] = math.log(observed / expected)
+    log_ratio = _whitened_concentration(mod_parts, whitening_m, radii_m, fourth_m, False)
+    del mod_parts
 
     dof_m = np.maximum(0.0, counts_m - 1.0)
     contr = dof_m / (dof_m + d)
@@ -680,27 +891,14 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
     scales_rad0 = np.hypot(1.0 / math.sqrt(len(x)), s_rad0 / math.sqrt(max(1, len(parts) - 1)))
     whitening0 = np.linalg.solve(factor0.T, vt_rad0.T / scales_rad0)
     k0 = len(parts)
-    lr0 = np.zeros(k0)
-    var0 = np.zeros(k0)
     rad0 = np.zeros(k0)
     f40 = np.zeros(k0)
-    sc0 = np.zeros((k0, d, d))
     for i_b, block in _blocks(x, labels, owner):
         res0 = (block - means[i_b]) @ whitening0
         r2_0 = np.einsum("ij,ij->i", res0, res0)
         rad0[i_b] += r2_0.sum()
         f40[i_b] += r2_0 @ r2_0
-        sc0[i_b] += res0.T @ res0
-    for i_b, part in enumerate(parts):
-        tot_r0 = rad0[i_b]
-        if tot_r0 == 0.0:
-            continue
-        m_c0 = part.count
-        sh0 = sc0[i_b] / tot_r0
-        exp0 = (1.0 + 2.0 * float(np.sum(sh0 * sh0))) * (m_c0 - 1) / (m_c0 + 1)
-        obs0 = m_c0 * f40[i_b] / (tot_r0 * tot_r0)
-        lr0[i_b] = math.log(obs0 / exp0)
-        var0[i_b] = _haar_variance(sh0, m_c0 - 1) / (exp0 * exp0)
+    lr0, var0 = _whitened_concentration(parts, whitening0, rad0, f40, True)
     pr0 = rad0.sum() / len(x)
     scl0 = (rad0 + pr0) / counts0 if pr0 else np.ones(k0)
     ex0 = _exchange(quotient.indptr, quotient.indices, quotient.data, volume, scl0, dim0)

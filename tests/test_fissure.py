@@ -1059,7 +1059,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
     fds_after = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
     shm_after = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
     assert fds_after <= fds_before, f"FD leak after warmup: {fds_before} -> {fds_after}"
-    assert shm_after == shm_before, f"SHM leak: {shm_after - shm_before}"
+    assert not (shm_after - shm_before), f"SHM leak: {shm_after - shm_before}"
 
     # 5. Interrupt AFTER _pack_shm on >= 2 MiB component (4 x 15,000 x 40 float32 = 2.4 MiB each)
     big_parts = []
@@ -1089,7 +1089,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
         _core._shutdown_pool_client()
     assert calls[0] >= 2, "Interrupt did not reach task dispatch after _pack_shm"
     shm_post_int = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
-    assert shm_post_int == shm_before, f"SHM leak after >=2 MiB interrupt: {shm_post_int - shm_before}"
+    assert not (shm_post_int - shm_before), f"SHM leak after >=2 MiB interrupt: {shm_post_int - shm_before}"
 
 
 def test_v090_packed_reference_predict_novelty_calibration():
@@ -1314,3 +1314,178 @@ def test_failed_refit_preserves_multi_component_predictor(monkeypatch, failure):
     fresh = Fissure(device="cpu").fit(X[:600])
     assert "n_components" not in model.stats_
     assert np.array_equal(model.predict(X), fresh.predict(X))
+def test_v0110_weighted_median_clock_starburst_immunity():
+    """Verify tie-invariant weighted-median _jumps clock resists sparse radial starburst tips (fails on v0.10.0)."""
+    from fissure._graph import _jumps
+    from scipy import sparse
+
+    rng = np.random.default_rng(1101)
+    n = 1200
+    x = rng.standard_normal((n, 6)).astype(np.float64)
+    # Build a clean k-NN graph + inject 1% sparse high-norm starburst tips
+    rows, cols, vals = [], [], []
+    for i in range(n):
+        for off in (1, 2, 3, 4):
+            j = (i + off) % n
+            rows.extend([i, j]); cols.extend([j, i]); vals.extend([1.0, 1.0])
+    # 12 starburst tips with one close neighbor and one far radial neighbor (kurtosis >> 100)
+    for t_i in range(12):
+        x[t_i, 0] += 80.0
+        rows.extend([t_i, 500 + t_i]); cols.extend([500 + t_i, t_i]); vals.extend([1e-3, 1e-3])
+    w = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n))
+    _, clock = _jumps(x, w.indptr, w.indices, w.data, np.ones(n, dtype=np.float64))
+    assert 1.0 <= clock < 2.0
+
+
+def test_v0110_gaussian_excess_chord_overlap_and_low_rank_factor():
+    """Verify 1D Gaussian-split excess _chord_overlap works on low-rank factor-backed _Moments (scatter=None) and equals 1.0 at F_1D <= 2/(pi-2) (fails on v0.10.0)."""
+    from fissure._stats import _Moments, _chord_overlap
+
+    # Low-rank factor-backed _Moments (scatter=None, r < D) simulating D=128 block with n=12 sites!
+    rng = np.random.default_rng(1102)
+    z_l = rng.standard_normal((12, 128))
+    z_l -= z_l.mean(0, keepdims=True)
+    z_r = rng.standard_normal((12, 128))
+    z_r -= z_r.mean(0, keepdims=True)
+    m_l = _Moments(12, np.zeros(128), None, radial=np.zeros(128), factor=z_l)
+    m_r = _Moments(12, np.zeros(128), None, radial=np.zeros(128), factor=z_r)
+    assert m_l.scatter is None and m_r.scatter is None
+
+    # Median-cut standard 1D Gaussian: F_1D = 2/(pi - 2) -> exact overlap == 1.0 (v0.10.0 returned (pi-2)/2 ~ 0.57!)
+    # Construct unit-variance along axis 0 with delta = sqrt(2/pi) * 2 = 2 * sqrt(2/pi), within_var = 1 - 2/pi
+    u_l = np.zeros((20, 128)); u_l[:, 0] = np.sqrt(1.0 - 2.0 / np.pi) * np.where(np.arange(20) % 2 == 0, 1.0, -1.0)
+    u_r = np.zeros((20, 128)); u_r[:, 0] = np.sqrt(1.0 - 2.0 / np.pi) * np.where(np.arange(20) % 2 == 0, 1.0, -1.0)
+    mg_l = _Moments(20, np.zeros(128), None, radial=np.zeros(128), factor=u_l)
+    mg_r = _Moments(20, np.zeros(128), None, radial=np.zeros(128), factor=u_r)
+    delta_cut = np.zeros(128); delta_cut[0] = 2.0 * np.sqrt(2.0 / np.pi)
+    ov_cut = _chord_overlap(mg_l, mg_r, delta_cut)
+    assert abs(ov_cut - 1.0) <= 1e-12
+    # Well-separated pair decays strictly < 0.05
+    delta_far = np.zeros(128); delta_far[0] = 6.0
+    ov_far = _chord_overlap(mg_l, mg_r, delta_far)
+    assert 0.0 < ov_far < 0.05
+    # Works smoothly on random low-rank blocks with scatter=None
+    d_rand = np.zeros(128); d_rand[0] = 1.0
+    ov_r = _chord_overlap(m_l, m_r, d_rand)
+    assert 0.0 < ov_r <= 1.0
+
+
+def test_v0110_discrete_lattice_ulp_tie_invariance_and_edge_cases():
+    """Verify Wilkinson isotropic tie-band clears Poisson(1.2) 8D (original, shifted, col-reversed), discrete rotation parity, and _knn edge cases (fails on v0.10.0)."""
+    from fissure._knn import _rank, compute_knn, resolve_device
+    from sklearn.metrics import adjusted_rand_score
+
+    # 1. Poisson(1.2) 8D 60k: original, shifted (+100.3), and column-reversed ALL return K=1!
+    x = np.random.default_rng(0).poisson(1.2, (60000, 8)).astype(np.float32)
+    m_cpu = Fissure(device="cpu").fit(x)
+    assert m_cpu.n_clusters_ == 1
+    assert Fissure(device="cpu").fit((x + np.float32(100.3)).astype(np.float32)).n_clusters_ == 1
+    assert Fissure(device="cpu").fit(np.ascontiguousarray(x[:, ::-1])).n_clusters_ == 1
+    if resolve_device() == "cuda":
+        m_gpu = Fissure(device="cuda").fit(x)
+        assert m_gpu.n_clusters_ == 1
+        np.testing.assert_array_equal(m_cpu.labels_, m_gpu.labels_)
+
+    # 2. Orthogonal-rotation invariance on discrete balanced_50pct_plus4 mixture
+    rng = np.random.default_rng(1103)
+    x_mix = np.vstack([
+        rng.poisson(1.2, (4000, 8)),
+        rng.poisson(1.2, (4000, 8)) + np.array([4, 0, 0, 0, 0, 0, 0, 0]),
+    ]).astype(np.float32)
+    Q, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    y_mix = np.repeat([0, 1], 4000)
+    l_raw = Fissure(device="cpu").fit(x_mix).labels_
+    l_rot = Fissure(device="cpu").fit((x_mix.astype(np.float64) @ Q).astype(np.float32)).labels_
+    assert adjusted_rand_score(l_raw, l_rot) >= 0.95
+    assert abs(adjusted_rand_score(y_mix, l_raw) - adjusted_rand_score(y_mix, l_rot)) <= 0.02
+
+    # 3. _knn isotropic_ties edge cases: exclude_self=False, nref == k+1, strict_n == k, and spread ties
+    grid = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 1.0]], dtype=np.float32)
+    idx_ns, d2_ns = _rank(grid, grid[:3], 3, "cpu", exclude_self=False, isotropic_ties=True)
+    assert idx_ns.shape == (3, 3) and np.all(np.isfinite(d2_ns)) and np.all(idx_ns >= 0)
+    idx_full, d2_full = _rank(grid, grid, len(grid) - 1, "cpu", exclude_self=True, isotropic_ties=True)
+    assert idx_full.shape == (len(grid), len(grid) - 1) and np.all(idx_full >= 0)
+    sp = np.full(len(grid), 0.25, dtype=np.float64)
+    idx_sp, d2_sp = _rank(grid, grid, 3, "cpu", exclude_self=True, spread=sp, isotropic_ties=True)
+    assert idx_sp.shape == (len(grid), 3) and np.all(np.isfinite(d2_sp)) and np.all(np.diff(d2_sp, axis=1) >= 0.0)
+
+    # 4. Equidistant, hypercube, and k-of-n structureless nulls must remain K=1 (catches 2-adic ultrametric ties)
+    assert Fissure(device="cpu").fit(np.eye(1024, dtype=np.float32)).n_clusters_ == 1
+    cube8 = ((np.arange(256, dtype=np.int32)[:, None] >> np.arange(8)) & 1).astype(np.float32)
+    assert Fissure(device="cpu").fit(cube8).n_clusters_ == 1
+    rng_k = np.random.default_rng(1104)
+    x_kofn = np.zeros((8000, 24), dtype=np.float32)
+    for r_i in range(8000):
+        x_kofn[r_i, rng_k.choice(24, size=6, replace=False)] = 1.0
+    assert Fissure(device="cpu").fit(x_kofn).n_clusters_ == 1
+
+    # 5. Concurrent multi-threaded fits on tied count data must be re-entrant (catches non-reentrant numba parallel aborts)
+    from concurrent.futures import ThreadPoolExecutor
+
+    x_cnt = np.random.default_rng(1105).poisson(1.2, (1500, 8)).astype(np.float32)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ks_thr = list(pool.map(lambda _: Fissure(device="cpu").fit(x_cnt).n_clusters_, range(4)))
+    assert ks_thr == [1, 1, 1, 1]
+
+
+def test_v0110_highd_1152_thin_factor_exactness_and_memory():
+    """Low-rank _Moments factor matches dense scatter to <=1e-13 and keeps D=1152 O(N*D)."""
+    from fissure._stats import _Moments, _adjusted_scale_distance, _block_scale_ridge, _chord_overlap
+
+    rng = np.random.default_rng(115201)
+    d = 1152
+    # Construct two low-rank blocks (n_a=24, n_b=30 << d=1152) and verify exact dense parity
+    xa = rng.standard_normal((24, d))
+    xb = rng.standard_normal((30, d)) + np.concatenate([np.full(16, 1.5), np.zeros(d - 16)])
+    xc = rng.standard_normal((18, d)) - np.concatenate([np.full(16, 0.8), np.zeros(d - 16)])
+
+    def make_pair(x):
+        mu = x.mean(axis=0)
+        dl = x - mu
+        r2 = np.einsum("ij,ij->i", dl, dl)
+        rad = dl.T @ (r2 - r2.mean())
+        m_f = _Moments(len(x), mu, None, members=(0,), radial=rad, factor=dl)
+        m_d = _Moments(len(x), mu, dl.T @ dl, members=(0,), radial=rad)
+        return m_f, m_d
+
+    fa, da = make_pair(xa)
+    fb, db = make_pair(xb)
+    fc, dc = make_pair(xc)
+    assert fa.scatter is None and fa.factor.shape == (24, d)
+
+    # Exact parity on trace, matvec, quad, inner, gram, join, ridge, chord, adjusted scale
+    v = rng.standard_normal(d)
+    axes, _ = np.linalg.qr(rng.standard_normal((d, 8)))
+    axes = axes.T
+    assert abs(fa.trace() - da.trace()) <= 1e-11
+    np.testing.assert_allclose(fa.matvec(v), da.matvec(v), rtol=1e-12, atol=1e-12)
+    assert abs(fa.quad(v) - da.quad(v)) <= 1e-11
+    assert abs(fa.inner(fb) - da.inner(db)) <= 1e-10
+    assert abs(fa.inner(db) - da.inner(db)) <= 1e-10
+    np.testing.assert_allclose(fa.gram(axes), da.gram(axes), rtol=1e-12, atol=1e-12)
+
+    jab_f = fa.join(fb).join(fc)
+    jab_d = da.join(db).join(dc)
+    assert jab_f.scatter is None and jab_f.factor.shape[0] < d
+    assert abs(jab_f.trace() - jab_d.trace()) <= 1e-10
+    np.testing.assert_allclose(jab_f.radial, jab_d.radial, rtol=1e-11, atol=1e-10)
+    np.testing.assert_allclose(jab_f.to_dense(), jab_d.scatter, rtol=1e-12, atol=1e-11)
+
+    delta = fa.mean - fb.mean
+    av, bv = fa.trace() / fa.count, fb.trace() / fb.count
+    assert abs(_chord_overlap(fa, fb, delta) - _chord_overlap(da, db, delta)) <= 1e-13
+    g_f, dh_f = _block_scale_ridge(fa, av, fb, delta)
+    g_d, dh_d = _block_scale_ridge(da, av, db, delta)
+    assert abs(g_f - g_d) <= 1e-13 and abs(dh_f - dh_d) <= 1e-13
+    s_f = _adjusted_scale_distance(fa, fb, av, bv, delta, 50.0)
+    s_d = _adjusted_scale_distance(da, db, av, bv, delta, 50.0)
+    assert abs(s_f - s_d) <= 1e-13
+
+    # End-to-end D=1152 fit with 2 distinct clusters succeeds fast with tiny memory
+    r_e = np.random.default_rng(115202)
+    X_hi = np.vstack([
+        r_e.standard_normal((240, d)),
+        r_e.standard_normal((240, d)) + np.concatenate([np.full(16, 4.0), np.zeros(d - 16)]),
+    ]).astype(np.float32)
+    m = Fissure(device="cpu").fit(X_hi)
+    assert m.n_clusters_ == 2
