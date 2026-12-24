@@ -3,43 +3,43 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 1.088,
+      "time_s": 1.132,
       "null_pass": true
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.719,
+      "time_s": 1.078,
       "null_pass": true
     },
     "null_student_t_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.681,
+      "time_s": 0.736,
       "null_pass": true
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 3.324,
+      "time_s": 3.418,
       "null_pass": true
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.556,
+      "time_s": 0.547,
       "null_pass": true
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.678,
+      "time_s": 0.692,
       "null_pass": true
     },
     "rare_extreme_50k": {
       "k_pred": 6,
       "noise_frac": 0.0,
-      "time_s": 4.978,
+      "time_s": 5.094,
       "ari": 0.9867,
       "nmi": 0.973,
       "rare_f1": 0.9815,
@@ -49,7 +49,7 @@
     "multiscale_imbalanced_40k": {
       "k_pred": 26,
       "noise_frac": 0.0,
-      "time_s": 3.14,
+      "time_s": 3.351,
       "ari": 1.0,
       "nmi": 1.0,
       "rare_f1": 1.0
@@ -57,14 +57,14 @@
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 1.569,
+      "time_s": 1.689,
       "ari": 1.0,
       "nmi": 1.0
     },
     "hydra_22k": {
       "k_pred": 29,
       "noise_frac": 0.0,
-      "time_s": 3.208,
+      "time_s": 3.197,
       "ari": 0.6402,
       "nmi": 0.8346,
       "rare_f1": 0.5631
@@ -72,7 +72,7 @@
     "immune_33k": {
       "k_pred": 39,
       "noise_frac": 0.0,
-      "time_s": 3.244,
+      "time_s": 3.288,
       "ari": 0.4265,
       "nmi": 0.6928,
       "rare_f1": 0.7273
@@ -80,7 +80,7 @@
     "heart_60k": {
       "k_pred": 35,
       "noise_frac": 0.0,
-      "time_s": 7.52,
+      "time_s": 7.331,
       "ari": 0.2503,
       "nmi": 0.574,
       "rare_f1": 0.2173
@@ -88,14 +88,14 @@
     "mnist_70k": {
       "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 10.352,
+      "time_s": 10.079,
       "ari": 0.9176,
       "nmi": 0.9049
     },
     "fmnist_70k": {
       "k_pred": 8,
       "noise_frac": 0.0,
-      "time_s": 9.959,
+      "time_s": 9.752,
       "ari": 0.4474,
       "nmi": 0.6625
     }
@@ -104,49 +104,49 @@
     "null_iso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 1.221,
+      "time_s": 1.174,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_aniso_gauss_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.762,
+      "time_s": 0.823,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_student_t_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.759,
+      "time_s": 0.77,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_swiss_roll_3d_15k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 3.347,
+      "time_s": 3.433,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_smooth_traj_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.64,
+      "time_s": 0.663,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "null_uniform_sheet_10k": {
       "k_pred": 1,
       "noise_frac": 0.0,
-      "time_s": 0.768,
+      "time_s": 0.811,
       "null_pass": true,
       "gpu_cpu_ari": 1.0
     },
     "rare_extreme_50k": {
       "k_pred": 6,
       "noise_frac": 0.0,
-      "time_s": 5.633,
+      "time_s": 5.903,
       "ari": 0.9867,
       "nmi": 0.973,
       "rare_f1": 0.9815,
@@ -157,7 +157,7 @@
     "multiscale_imbalanced_40k": {
       "k_pred": 26,
       "noise_frac": 0.0,
-      "time_s": 2.408,
+      "time_s": 2.537,
       "ari": 1.0,
       "nmi": 1.0,
       "rare_f1": 1.0,
@@ -166,7 +166,7 @@
     "hierarchical_tree_30k": {
       "k_pred": 60,
       "noise_frac": 0.0,
-      "time_s": 1.737,
+      "time_s": 1.843,
       "ari": 1.0,
       "nmi": 1.0,
       "gpu_cpu_ari": 1.0
@@ -174,7 +174,7 @@
     "hydra_22k": {
       "k_pred": 29,
       "noise_frac": 0.0,
-      "time_s": 3.494,
+      "time_s": 3.512,
       "ari": 0.6402,
       "nmi": 0.8346,
       "rare_f1": 0.5631,
@@ -183,7 +183,7 @@
     "immune_33k": {
       "k_pred": 39,
       "noise_frac": 0.0,
-      "time_s": 4.082,
+      "time_s": 4.226,
       "ari": 0.4265,
       "nmi": 0.6928,
       "rare_f1": 0.7273,
@@ -192,7 +192,7 @@
     "heart_60k": {
       "k_pred": 35,
       "noise_frac": 0.0,
-      "time_s": 8.78,
+      "time_s": 8.416,
       "ari": 0.2503,
       "nmi": 0.574,
       "rare_f1": 0.2173,
@@ -201,7 +201,7 @@
     "mnist_70k": {
       "k_pred": 10,
       "noise_frac": 0.0,
-      "time_s": 14.856,
+      "time_s": 12.412,
       "ari": 0.9176,
       "nmi": 0.9049,
       "gpu_cpu_ari": 1.0
@@ -209,7 +209,7 @@
     "fmnist_70k": {
       "k_pred": 8,
       "noise_frac": 0.0,
-      "time_s": 12.013,
+      "time_s": 11.807,
       "ari": 0.4474,
       "nmi": 0.6625,
       "gpu_cpu_ari": 1.0
@@ -250,8 +250,8 @@
       "test_in_dist_ari": 0.4791,
       "test_in_dist_nmi": 0.7828,
       "ood_novelty_auroc": 0.9635,
-      "predict_time_s": 0.0267,
-      "predict_cells_per_s": 163138
+      "predict_time_s": 0.0241,
+      "predict_cells_per_s": 180536
     },
     "mnist_70k": {
       "row_perm_ari": 1.0,
@@ -265,8 +265,8 @@
       "test_in_dist_ari": 0.9532,
       "test_in_dist_nmi": 0.9394,
       "ood_novelty_auroc": 0.9491,
-      "predict_time_s": 0.0783,
-      "predict_cells_per_s": 143136
+      "predict_time_s": 0.0797,
+      "predict_cells_per_s": 140598
     }
   },
   "blind_holdout": {
@@ -278,7 +278,7 @@
         "fissure_gpu": {
           "k_pred": 8,
           "noise_frac": 0.0,
-          "time_s": 0.153,
+          "time_s": 0.14,
           "ari": 0.9382,
           "nmi": 0.9191,
           "rare_f1": 0.9286
@@ -286,7 +286,7 @@
         "fissure_cpu": {
           "k_pred": 8,
           "noise_frac": 0.0,
-          "time_s": 0.172,
+          "time_s": 0.163,
           "ari": 0.9382,
           "nmi": 0.9191,
           "rare_f1": 0.9286,
@@ -374,7 +374,7 @@
         "fissure_cpu": {
           "k_pred": 5,
           "noise_frac": 0.0,
-          "time_s": 0.216,
+          "time_s": 0.21,
           "ari": 0.2283,
           "nmi": 0.4982,
           "rare_f1": 0.0216,
@@ -454,7 +454,7 @@
         "fissure_gpu": {
           "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 1.332,
+          "time_s": 1.286,
           "ari": 0.4349,
           "nmi": 0.7045,
           "rare_f1": 0.4204
@@ -462,7 +462,7 @@
         "fissure_cpu": {
           "k_pred": 26,
           "noise_frac": 0.0,
-          "time_s": 1.536,
+          "time_s": 1.449,
           "ari": 0.4349,
           "nmi": 0.7045,
           "rare_f1": 0.4204,
@@ -542,7 +542,7 @@
         "fissure_gpu": {
           "k_pred": 33,
           "noise_frac": 0.0,
-          "time_s": 4.129,
+          "time_s": 4.126,
           "ari": 0.4768,
           "nmi": 0.718,
           "rare_f1": 0.8043
@@ -550,7 +550,7 @@
         "fissure_cpu": {
           "k_pred": 33,
           "noise_frac": 0.0,
-          "time_s": 4.576,
+          "time_s": 4.506,
           "ari": 0.4768,
           "nmi": 0.718,
           "rare_f1": 0.8043,
@@ -629,7 +629,7 @@
       "D": 32,
       "k_pred": 1,
       "null_pass": true,
-      "time_s": 13.88,
+      "time_s": 14.27,
       "peak_vram_gb": 0.2
     },
     "atlas_1M_20cls_rare": {
@@ -640,7 +640,7 @@
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
       "rare_0.05pct_8seeds": "8/8",
-      "time_s": 23.15,
+      "time_s": 23.46,
       "peak_vram_gb": 0.2,
       "runs_3_bit_identical": true
     },
@@ -651,11 +651,11 @@
       "k_pred": 20,
       "ari": 1.0,
       "rare_0.05pct_f1": 1.0,
-      "time_s": 93.95,
+      "time_s": 94.64,
       "peak_vram_gb": 0.2
     }
   },
-  "version": "0.11.0",
+  "version": "0.12.0",
   "adversarial_multiseed": {
     "traj_density_192": "191/192",
     "line_density_48": "48/48",
@@ -685,10 +685,10 @@
       "n_draws": 10,
       "frac": 0.99,
       "seeds": "1000..1009",
-      "min_ari": 0.7491,
-      "med_ari": 0.9389,
-      "max_ari": 0.9429,
-      "k_min": 7,
+      "min_ari": 0.9369,
+      "med_ari": 0.9394,
+      "max_ari": 0.9463,
+      "k_min": 8,
       "k_med": 8,
       "k_max": 8,
       "k_collapses": 0

@@ -3,5 +3,5 @@
 from ._core import Fissure, fissure
 from . import tl
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 __all__ = ["Fissure", "fissure", "tl", "__version__"]

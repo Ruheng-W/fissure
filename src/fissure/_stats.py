@@ -249,6 +249,12 @@ def _blocks(x, labels, owner):
             yield y[a], values[a:b]
 
 
+def _log_odds(p):
+    """Log odds of a probability, bounded one rounding unit away from certainty."""
+    p = min(p, 1.0 - np.finfo(float).eps)
+    return math.log(p) - math.log1p(-p) if p > 0.0 else -math.inf
+
+
 def _haar_variance(scatter, df):
     """Variance of m times the normalized squared-radius concentration.
 
@@ -603,7 +609,16 @@ class _Background:
         if infl <= 0.0:
             return mu0, -math.inf
         g_loc = float(hm @ (lm["m_wit"] @ hm))
-        ln_loc = infl + math.log(-math.expm1(-infl)) - max(0.0, g_loc)
+        info = np.finfo(float)
+        energy = np.outer(p_loc, p_loc) * lm["gap2"]
+        g_gab = 0.0
+        for part, total in (
+            (p_loc @ lm["returned"], p_loc @ lm["offset2"]),
+            (np.sum(energy * lm["beyond"]), energy.sum()),
+        ):
+            share = min(max(float(part / total), info.tiny), 1.0 - info.eps) if total > 0.0 else 0.5
+            g_gab += _log_odds(share)
+        ln_loc = infl + math.log(-math.expm1(-infl)) - max(0.0, g_loc) - max(0.0, g_gab)
         return mu0, ln_loc
 
     def _overlap_terms(self, left, right, has_external=True):
@@ -841,12 +856,44 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
         radii_m[mi] += r2.sum()
         fourth_m[mi] += r2 @ r2
     log_ratio = _whitened_concentration(mod_parts, whitening_m, radii_m, fourth_m, False)
+    pi_m = vol_mod / vol_mod.sum()
+    centre = pi_m @ means_m
+    offset = means_m - centre
+    step = q_mod.multiply(1.0 / vol_mod[:, None]).tocsr()
+    back = step @ (step @ means_m) - centre
+    offset2 = np.einsum("ij,ij->i", offset, offset)
+    returned = np.einsum("ij,ij->i", back, offset)
+    # Cut one unimodal population at its mode (Khintchine): each side's mean lies
+    # within sqrt(3) of its own standard deviation, so the two means sit at most
+    # sqrt(3) * (s_a + s_b) apart. Only the excess across Gabriel neighbours needs
+    # a second population. Computed via thin factors to stay strictly O(N * d).
+    gap2 = np.zeros((km, km))
+    width = np.zeros((km, km))
+    for mi, part in enumerate(mod_parts):
+        delta_m = means_m - part.mean
+        gap2[mi] = np.einsum("ij,ij->i", delta_m, delta_m)
+        denom_g = np.where(gap2[mi] > 0.0, gap2[mi], 1.0)
+        if part.factor is not None:
+            if len(part.factor):
+                proj_m = delta_m @ part.factor.T
+                along = np.einsum("ij,ij->i", proj_m, proj_m) / denom_g
+            else:
+                along = np.zeros(km, dtype=np.float64)
+        else:
+            along = np.einsum("ij,ij->i", delta_m @ part.scatter, delta_m) / denom_g
+        width[mi] = np.sqrt((np.maximum(0.0, along) + radius2 / d) / part.count)
+    near = gap2 > 0.0
+    beyond = np.maximum(0.0, 1.0 - 3.0 * (width + width.T) ** 2 / np.where(near, gap2, 1.0))
+    slack = 1.0 - math.sqrt(np.finfo(float).eps)
+    for mi in range(km):
+        filled = gap2[:, mi, None] + gap2[mi] < slack * gap2
+        filled[mi] = filled[:, mi] = False
+        near &= ~filled
+    gap2 = np.where(near, gap2, 0.0)
     del mod_parts
 
     dof_m = np.maximum(0.0, counts_m - 1.0)
     contr = dof_m / (dof_m + d)
-
-    pi_m = vol_mod / vol_mod.sum()
     inv_m = 1.0 / np.sqrt(vol_mod)
     walk_m = q_mod.multiply(inv_m[:, None]).multiply(inv_m).toarray()
     rt_m = np.sqrt(pi_m)
@@ -921,6 +968,10 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
         "d": d,
         "retained": retained,
         "m_wit": m_wit,
+        "offset2": offset2,
+        "returned": returned,
+        "gap2": gap2,
+        "beyond": beyond,
         "eta_w": eta_w,
         "mod_of_cand": mod_of_cand,
         "km": km,

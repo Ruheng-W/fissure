@@ -848,6 +848,7 @@ def _fit_cc_from_knn_worker(payload):
             state_knn,
             frozen_knn,
             return_state=True,
+            spread=spread,
         )
         n_cc_sub, _ = sparse.csgraph.connected_components(w, directed=False)
         if n_cc_sub > 1:

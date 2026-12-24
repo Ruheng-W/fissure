@@ -1403,12 +1403,12 @@ def test_v0110_discrete_lattice_ulp_tie_invariance_and_edge_cases():
 
     # 3. _knn isotropic_ties edge cases: exclude_self=False, nref == k+1, strict_n == k, and spread ties
     grid = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 1.0]], dtype=np.float32)
-    idx_ns, d2_ns = _rank(grid, grid[:3], 3, "cpu", exclude_self=False, isotropic_ties=True)
+    idx_ns, d2_ns = _rank(grid, grid[:3], 3, "cpu", exclude_self=False)
     assert idx_ns.shape == (3, 3) and np.all(np.isfinite(d2_ns)) and np.all(idx_ns >= 0)
-    idx_full, d2_full = _rank(grid, grid, len(grid) - 1, "cpu", exclude_self=True, isotropic_ties=True)
+    idx_full, d2_full = _rank(grid, grid, len(grid) - 1, "cpu", exclude_self=True)
     assert idx_full.shape == (len(grid), len(grid) - 1) and np.all(idx_full >= 0)
     sp = np.full(len(grid), 0.25, dtype=np.float64)
-    idx_sp, d2_sp = _rank(grid, grid, 3, "cpu", exclude_self=True, spread=sp, isotropic_ties=True)
+    idx_sp, d2_sp = _rank(grid, grid, 3, "cpu", exclude_self=True, spread=sp)
     assert idx_sp.shape == (len(grid), 3) and np.all(np.isfinite(d2_sp)) and np.all(np.diff(d2_sp, axis=1) >= 0.0)
 
     # 4. Equidistant, hypercube, and k-of-n structureless nulls must remain K=1 (catches 2-adic ultrametric ties)
@@ -1625,3 +1625,149 @@ def test_parallel_pool_fork_safety():
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 and parent_proc.poll() is None
     assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
     _core._shutdown_pool_client()
+
+def test_v0120_smalln_khintchine_gabriel_noise_recovery():
+    """Verify Bayesian Khintchine Gabriel-gap + 2-step return noise odds rescue Small-N clusters in high-d (fails on v0.11.0)."""
+    rng = np.random.default_rng(1301)
+    # 300 points in 50D with 3 well-separated clusters + realistic heavy radial variance (simulating small-N log1p PCA)
+    scales = rng.lognormal(0.0, 0.25, (300, 1))
+    means = np.zeros((3, 50))
+    means[0, 0] = 3.7
+    means[1, 1] = 3.7
+    means[2, 2] = 3.7
+    y = np.repeat(np.arange(3, dtype=np.int32), 100)
+    X = (means[y] + rng.standard_normal((300, 50)) * scales).astype(np.float32)
+    m = Fissure(device="cpu").fit(X)
+    assert m.n_clusters_ == 3
+    # Verify exact shift, scale, and orthogonal rotation invariance of the Gabriel noise update
+    Q, _ = np.linalg.qr(rng.standard_normal((50, 50)))
+    m_sh = Fissure(device="cpu").fit((X + 500.0).astype(np.float32))
+    m_sc = Fissure(device="cpu").fit((X * 1e-4).astype(np.float32))
+    m_rt = Fissure(device="cpu").fit((X @ Q.astype(np.float32)).astype(np.float32))
+    assert m_sh.n_clusters_ == 3 and m_sc.n_clusters_ == 3 and m_rt.n_clusters_ == 3
+    # Single homogeneous heavy-scale small-N null (N=300, d=50) must stay K=1
+    X_null = (rng.standard_normal((300, 50)) * rng.lognormal(0.0, 0.25, (300, 1))).astype(np.float32)
+    assert Fissure(device="cpu").fit(X_null).n_clusters_ == 1
+
+
+def test_v0120_local_model_exposes_khintchine_gabriel_keys():
+    """Verify _background populates thin-factor-safe offset2, returned, gap2, and beyond in local_model (fails on v0.11.0)."""
+    from fissure._graph import graph
+    from fissure._propose import contract, propose
+    from fissure._stats import _background
+    from fissure._support import Rows, quadrature
+
+    rng = np.random.default_rng(1302)
+    X = np.vstack([rng.standard_normal((80, 40)), rng.standard_normal((80, 40)) + 4.0]).astype(np.float32)
+    xr = Rows(X)
+    sites, owner, count, spread = quadrature(xr, "cpu", return_spread=True)
+    ev = xr.span()
+    w, _, _, _, _, state = graph(sites, count, "cpu", len(ev), return_state=True, spread=spread)
+    z = propose(w, state)
+    q = contract(w, z)
+    vol = np.asarray(q.sum(axis=1)).ravel()
+    _, bg = _background(xr, ev, z, owner, q, vol, w, state=state)
+    for key in ("offset2", "returned", "gap2", "beyond"):
+        assert key in bg.local_model
+
+def test_v0120_zero_hash_onehot_and_colperm_invariance():
+    """Zero-hash comonotone tie-shell operator eliminates 1-of-d one-hot splits and hash-seed drift."""
+    from fissure._knn import resolve_device
+
+    rng = np.random.default_rng(30000 + 20000 + 100 * 200 + 0)
+    cats = rng.integers(0, 200, size=20000)
+    x_oh = np.zeros((20000, 200), dtype=np.float32)
+    x_oh[np.arange(20000), cats] = 1.0
+    m_oh = Fissure(device="cpu").fit(x_oh)
+    assert m_oh.n_clusters_ == 1
+
+    # Exact equidistant simplex & column-permutation invariance on tied Poisson mixture
+    assert Fissure(device="cpu").fit(np.eye(200, dtype=np.float32)).n_clusters_ == 1
+    rng_p = np.random.default_rng(777000)
+    y_p = np.repeat(np.arange(3), 4000)
+    x_p = rng_p.poisson(1.0, (12000, 8)).astype(np.float32)
+    x_p[np.arange(12000), y_p] += 3.0
+    m_o = Fissure(device="cpu").fit(x_p)
+    m_r = Fissure(device="cpu").fit(np.ascontiguousarray(x_p[:, ::-1]))
+    assert m_o.n_clusters_ == m_r.n_clusters_ == 3
+    if resolve_device() == "cuda":
+        m_g = Fissure(device="cuda").fit(x_p)
+        np.testing.assert_array_equal(m_o.labels_, m_g.labels_)
+def test_v0120_shared_shell_block_mixed_inner_boundary_and_empty_last_row():
+    """Verify _shared_shell_union exactness when deg == n-1 with ic[i] > 0 and site 0 on boundary, plus empty last row."""
+    from fissure._graph import _shared_shell_union
+
+    # Case 1: n = 5, row 0 has deg = 4 = n-1 with site 1 on boundary (lowest index in row 0!) AND site 2 strictly inner (ic[0] = 1).
+    # Row 1 has site 0 on boundary (lowest index in row 1 = 0!) AND site 2 strictly inner (ic[1] = 1).
+    # The old is_bnd[p0] == 1 shortcut misfired here!
+    n = 5
+    ip = np.array([0, 4, 8, 12, 16, 20], dtype=np.int64)
+    ids = np.array([
+        1, 2, 3, 4,
+        0, 2, 3, 4,
+        0, 1, 3, 4,
+        0, 1, 2, 4,
+        0, 1, 2, 3,
+    ], dtype=np.int32)
+    is_bnd = np.array([
+        1, 0, 1, 1,
+        1, 0, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+    ], dtype=np.uint8)
+    ic = np.array([1, 1, 0, 0, 0], dtype=np.int32)
+    bc = np.array([3, 3, 4, 4, 4], dtype=np.int32)
+    sizes = np.array([3.0, 3.0, 2.0, 2.0, 2.0], dtype=np.float64)
+    K_val = np.array([
+        0.4, 0.9, 0.4, 0.4,
+        0.5, 0.8, 0.5, 0.5,
+        0.3, 0.3, 0.3, 0.3,
+        0.3, 0.3, 0.3, 0.3,
+        0.3, 0.3, 0.3, 0.3,
+    ], dtype=np.float64)
+    P_val = np.empty_like(K_val)
+    for i in range(n):
+        for p in range(ip[i], ip[i + 1]):
+            P_val[p] = 1.0 if is_bnd[p] == 0 else (sizes[i] - ic[i]) / bc[i]
+    H_val = P_val * K_val
+    W = _shared_shell_union(ip, ids, H_val, K_val, P_val, is_bnd, sizes, ic, bc).toarray()
+
+    # Exact brute-force reference matching the comonotone coupling formula:
+    H_d = np.zeros((n, n)); P_d = np.zeros((n, n)); B_d = np.zeros((n, n), dtype=np.uint8)
+    for i in range(n):
+        for p in range(ip[i], ip[i + 1]):
+            j = ids[p]; H_d[i, j] = H_val[p]; P_d[i, j] = P_val[p]; B_d[i, j] = is_bnd[p]
+    corr = np.ones(n)
+    for i in range(n):
+        t = sizes[i] - ic[i]
+        if bc[i] > 1 and t > 0:
+            corr[i] = ((t - 1.0) / (bc[i] - 1.0)) / (t / bc[i])
+    D_ref = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i == j: continue
+            s = 0.0
+            for h in range(n):
+                if h == i or h == j: continue
+                hih = H_d[i, h] * (corr[i] if (B_d[i, j] == 1 and B_d[i, h] == 1) else 1.0)
+                s += hih * H_d[j, h]
+            D_ref[i, j] = s
+    W_ref = (
+        H_d + H_d.T
+        + np.minimum(P_d, P_d.T) * np.maximum(D_ref, D_ref.T)
+        + np.maximum(P_d - P_d.T, 0.0) * D_ref
+        + np.maximum(P_d.T - P_d, 0.0) * D_ref.T
+    )
+    np.fill_diagonal(W_ref, 0.0)
+    assert np.allclose(W, W_ref, atol=1e-12, rtol=1e-12), f"max diff {np.max(np.abs(W - W_ref))}"
+
+    # Case 2: Empty last row must not raise IndexError in reduceat
+    ip_e = np.array([0, 1, 2, 2], dtype=np.int64)
+    ids_e = np.array([1, 0], dtype=np.int32)
+    b_e = np.array([0, 0], dtype=np.uint8)
+    w_e = _shared_shell_union(
+        ip_e, ids_e, np.array([0.5, 0.5]), np.array([0.5, 0.5]), np.array([1.0, 1.0]),
+        b_e, np.array([1.0, 1.0, 0.0]), np.array([1, 1, 0], dtype=np.int32), np.array([0, 0, 0], dtype=np.int32),
+    ).toarray()
+    assert w_e.shape == (3, 3) and np.allclose(w_e[2], 0.0)

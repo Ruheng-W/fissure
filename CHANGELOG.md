@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.0] - 2026-12-23
+
+### Added
+- **Symmetric Khintchine-Gabriel + 2-step return witness penalty (`src/fissure/_stats.py`):** Adds the non-negative witness penalty `-max(0, g_gab)` alongside the existing d-dimensional radial-noise term `infl`, local witness penalty `-max(0, g_loc)`, and 1D Gaussian-split scale-gradient discount (O(N d) thin-factor safe, with `np.maximum(0.0, along)` guard). Lifts fresh-PCA small-N ARI at N = 150/300/600/1,200 (0.596 -> 0.665, 0.743 -> 0.786, 0.760 -> 0.766, 0.779 -> 0.804; 0/30 small-N Poisson nulls), lifts Open17 mean rare F1 0.369 -> 0.423 (`zheng_facs_rare_0p2pct` 0.005 -> 0.273, `duo_zhengmix4eq` 0.686 -> 0.783), and lifts 42-panel tied mean ARI 0.207 -> 0.251 (nested 10M on the original seed-2026 generator stays identical to v0.11.0 at K = 23, macro-F1 0.961, 0.005% rare F1 0.927).
+- **Zero-hash comonotone tie-shell operator (`src/fissure/_knn.py:tie_shells`, `_scope.py:resolution_shell`, `_graph.py:_shared_shell_union`):** Replaces the SplitMix64 tie hash completely (deleting all SplitMix64 hash constants, -5 distinct numeric literals in `src/` while occurrences rise by +51 including factor 3.0 in `_background`) with exact deterministic comonotone coupling over Wilkinson-indistinguishable boundary tie shells. Eliminates v0.11.0's single-category one-hot regression (18/72 -> 0/72), eliminates Rule (3) tied-panel seed/hash flips (12.4% -> 0.0%; tie change alone gives tied 42-panel mean ARI 0.191, with the Khintchine-Gabriel penalty lifting composed v0.12.0 to 0.251), holds 0/70 discrete lattices, 0/7 identity, 0/15 grids, 0/6 concurrent threaded count aborts, and 36/36 byte-exact continuous atlases.
+- **PR #15 & regression tests (`tests/test_fissure.py`):** Preserves community PR #15 (process-group abort and fork-safe pool reset) and adds 4 regression tests (`test_v0120_*`: small-N Khintchine-Gabriel recovery & invariance, thin-factor `local_model` keys, zero-hash one-hot & column-permutation invariance, and `_shared_shell_block` mixed inner/boundary + empty-last-row exactness; 88 passed CUDA / 87 passed, 1 skipped zero-torch CPU).
+
+### Known Tradeoffs
+- Open17 mean ARI shifts 0.7575 -> 0.7492 (-0.0083) and mean NMI shifts 0.8070 -> 0.7928 (-0.0141) across 4 smaller sets (`duo_kumar` 0.989 -> 0.983, `duo_trapnell` ARI 0.479 -> 0.420 & macro-F1 0.745 -> 0.679, `mixology_sc_10x` 0.858 -> 0.791, `mixology_sc_dropseq` 0.870 -> 0.754), while Open17 rare F1 rises +5.35 pp (0.3695 -> 0.4230) and macro-F1 rises 0.7672 -> 0.7678. Paired timings stay near parity (`atlas_10M` 3-rep 86.7 -> 83.6 s, `MNIST` CPU 5-rep 14.5 -> 13.9 s), while 3 of 22 pairs (`multiscale_imbalanced_40k` GPU, `hierarchical_tree_30k` GPU/CPU) are ~5% slower.
+- Removing SplitMix64's random subset noise raises sparse k-of-n splits from 42/432 to 89/432 (still 1.7x below v0.10.0's 150/432; dense 18-shape subset 1/108), while eliminating all 18/72 single-category one-hot regressions and all 12.4% tied-panel hash flips; 8D `log1p(Poisson(1.2))` still splits.
+- Two sensitive scale-residualization constants in `_stats.py` (`0.5 * rank` and decay rate `2.0`) remain tracked as open canonicalization targets (0 new cliffs added).
+
 ## [0.11.0] - 2026-12-23
 
 ### Added

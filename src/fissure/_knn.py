@@ -400,192 +400,6 @@ def _ordered(ref, query, ids, ref_spread=None, query_spread=None):
 
 
 
-@njit(cache=True, nogil=True)
-def _mix64(x):
-    """Standard SplitMix64 bijection for symmetric deterministic tie-breaking."""
-    z = np.uint64(x) + np.uint64(0x9E3779B97F4A7C15)
-    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-    return z ^ (z >> np.uint64(31))
-
-
-@njit(cache=True, nogil=True)
-def _tie_key(row_id, ref_id):
-    """Symmetric unordered-pair hash breaking distance ties with zero shared-bit ultrametric."""
-    if row_id < 0:
-        return _mix64(np.uint64(ref_id))
-    a = np.uint64(row_id)
-    b = np.uint64(ref_id)
-    if a > b:
-        a, b = b, a
-    return _mix64((a << np.uint64(32)) ^ b ^ _mix64(a))
-
-
-@njit(cache=True, nogil=True)
-def _sort_tol_runs(ids, d2, row_ids, tol):
-    """Order every Wilkinson-indistinguishable distance shell by _tie_key.
-
-    Each run [a, b) with d2[b] - d2[a] <= tol is ordered strictly by _tie_key
-    and assigned its shell minimum d2[a] so output radii remain monotone and
-    free of IEEE-754 mantissa rounding asymmetry.
-    """
-    n, m = ids.shape
-    for r in range(n):
-        q_id = row_ids[r]
-        t_r = tol[r]
-        a = 0
-        while a < m:
-            b = a + 1
-            base_d = d2[r, a]
-            while b < m and (d2[r, b] - base_d) <= t_r:
-                b += 1
-            if b - a > 1:
-                for i_s in range(a + 1, b):
-                    ki = ids[r, i_s]
-                    kk = _tie_key(q_id, ki)
-                    j_s = i_s - 1
-                    while j_s >= a and _tie_key(q_id, ids[r, j_s]) > kk:
-                        ids[r, j_s + 1] = ids[r, j_s]
-                        j_s -= 1
-                    ids[r, j_s + 1] = ki
-                for i_s in range(a, b):
-                    d2[r, i_s] = base_d
-            a = b
-
-
-@njit(cache=True, nogil=True)
-def _resolve_tie_rows_chunk(blocks, spread_blocks, has_spread, nref, query, query_spread, row_ids, dk, tol, k, out_ids, out_d2, r_start, r_end):
-    """Thread-safe nogil SIMD-tiled Wilkinson tie-band resolution for rows [r_start, r_end)."""
-    nb, d, width = blocks.shape
-    buf = np.empty(width, np.float64)
-    s_ids = np.empty(k, np.int32)
-    s_d2 = np.empty(k, np.float64)
-    t_ids = np.empty(k, np.int32)
-    t_d2 = np.empty(k, np.float64)
-    t_key = np.empty(k, np.uint64)
-    for r in range(r_start, r_end):
-        q_id = row_ids[r]
-        t_r = tol[r]
-        lo = dk[r] - t_r
-        hi = dk[r] + t_r
-        qsp = query_spread[r] if has_spread else 0.0
-        strict_n = 0
-        tie_n = 0
-        for b in range(nb):
-            offset = b * width
-            limit = min(width, nref - offset)
-            if has_spread:
-                for t in range(width):
-                    buf[t] = spread_blocks[b, t] + qsp
-            else:
-                for t in range(width):
-                    buf[t] = 0.0
-            for h in range(d):
-                a = query[r, h]
-                for t in range(width):
-                    diff = blocks[b, h, t] - a
-                    buf[t] += diff * diff
-            if offset <= q_id < offset + width:
-                buf[q_id - offset] = np.inf
-            for t in range(limit):
-                val = buf[t]
-                if val > hi:
-                    continue
-                j = offset + t
-                if val < lo:
-                    if strict_n < k:
-                        s_ids[strict_n] = j
-                        s_d2[strict_n] = val
-                        strict_n += 1
-                else:
-                    key = _tie_key(q_id, j)
-                    if tie_n < k:
-                        slot = tie_n
-                        tie_n += 1
-                        while slot > 0:
-                            par = (slot - 1) >> 1
-                            if t_key[par] >= key:
-                                break
-                            t_key[slot] = t_key[par]
-                            t_ids[slot] = t_ids[par]
-                            t_d2[slot] = t_d2[par]
-                            slot = par
-                        t_key[slot] = key
-                        t_ids[slot] = j
-                        t_d2[slot] = val
-                    elif key < t_key[0]:
-                        slot = 0
-                        while 2 * slot + 1 < k:
-                            child = 2 * slot + 1
-                            other = child + 1
-                            if other < k and t_key[other] > t_key[child]:
-                                child = other
-                            if key >= t_key[child]:
-                                break
-                            t_key[slot] = t_key[child]
-                            t_ids[slot] = t_ids[child]
-                            t_d2[slot] = t_d2[child]
-                            slot = child
-                        t_key[slot] = key
-                        t_ids[slot] = j
-                        t_d2[slot] = val
-        need = k - strict_n
-        if need > 0 and tie_n > need:
-            end = tie_n - 1
-            while end > 0:
-                tk0, ti0, td0 = t_key[0], t_ids[0], t_d2[0]
-                t_key[0], t_ids[0], t_d2[0] = t_key[end], t_ids[end], t_d2[end]
-                t_key[end], t_ids[end], t_d2[end] = tk0, ti0, td0
-                slot = 0
-                while 2 * slot + 1 < end:
-                    child = 2 * slot + 1
-                    other = child + 1
-                    if other < end and t_key[other] > t_key[child]:
-                        child = other
-                    if t_key[slot] >= t_key[child]:
-                        break
-                    t_key[slot], t_key[child] = t_key[child], t_key[slot]
-                    t_ids[slot], t_ids[child] = t_ids[child], t_ids[slot]
-                    t_d2[slot], t_d2[child] = t_d2[child], t_d2[slot]
-                    slot = child
-                end -= 1
-        for a in range(1, strict_n):
-            kd = s_d2[a]
-            ki = s_ids[a]
-            b_i = a - 1
-            while b_i >= 0 and s_d2[b_i] > kd:
-                s_d2[b_i + 1] = s_d2[b_i]
-                s_ids[b_i + 1] = s_ids[b_i]
-                b_i -= 1
-            s_d2[b_i + 1] = kd
-            s_ids[b_i + 1] = ki
-        if strict_n + tie_n >= k:
-            for u in range(strict_n):
-                out_ids[r, u] = s_ids[u]
-                out_d2[r, u] = s_d2[u]
-            take = min(need, tie_n)
-            for u in range(take):
-                out_ids[r, strict_n + u] = t_ids[u]
-                out_d2[r, strict_n + u] = t_d2[u]
-
-
-def _resolve_tie_rows(blocks, spread_blocks, has_spread, nref, query, query_spread, row_ids, dk, tol, k, out_ids, out_d2):
-    """Dispatch Wilkinson tie-band resolution across re-entrant Python threads (re-entrant nogil chunks)."""
-    nq = len(query)
-    workers = min(get_num_threads(), max(1, nq // 32))
-    if workers <= 1:
-        _resolve_tie_rows_chunk(blocks, spread_blocks, has_spread, nref, query, query_spread, row_ids, dk, tol, k, out_ids, out_d2, 0, nq)
-        return
-    step = (nq + workers - 1) // workers
-    ranges = [(s, min(nq, s + step)) for s in range(0, nq, step)]
-    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-        futs = [
-            pool.submit(_resolve_tie_rows_chunk, blocks, spread_blocks, has_spread, nref, query, query_spread, row_ids, dk, tol, k, out_ids, out_d2, a, b)
-            for a, b in ranges
-        ]
-        for fut in futs:
-            fut.result()
-
 
 def _pack_ref_blocks(ref, ref_spread=None):
     width = 128
@@ -609,42 +423,129 @@ def _pack_ref_blocks(ref, ref_spread=None):
     return blocks, sp_blocks
 
 
-def _apply_isotropic_ties(ref, ref_spread, part, q_sp, ii, dd, k, start, exclude_self, gamma, extra, pack_cache):
-    """Resolve IEEE-754 Wilkinson boundary & internal shell ties identically on CPU and CUDA."""
-    has_sp = ref_spread is not None
-    empty = np.empty(0, np.float64)
-    dk = dd[:, k - 1]
-    sqrt_dk = np.sqrt(np.maximum(dk, 0.0))
-    q_norm = np.linalg.norm(part, axis=1)
-    tol = gamma * (2.0 * sqrt_dk * (2.0 * q_norm + sqrt_dk) + dk)
-    rids = (start + np.arange(len(part), dtype=np.int64)) if exclude_self else np.full(len(part), -1, np.int64)
-    if extra > k:
-        tied = np.flatnonzero(dd[:, -1] - dk <= tol)
-        if len(tied):
-            key_c = has_sp
-            if key_c not in pack_cache:
-                pack_cache[key_c] = _pack_ref_blocks(ref, ref_spread if has_sp else None)
-            blocks, sp_blocks = pack_cache[key_c]
-            o_i = np.ascontiguousarray(ii[tied, :k])
-            o_d = np.ascontiguousarray(dd[tied, :k])
-            _resolve_tie_rows(
-                blocks, sp_blocks, has_sp, len(ref),
-                part[tied], q_sp[tied] if has_sp else empty,
-                rids[tied], dk[tied], tol[tied], k, o_i, o_d,
-            )
-            ii[tied, :k] = o_i
-            dd[tied, :k] = o_d
-    if k > 1:
-        has_any = np.any(np.diff(dd[:, :k], axis=1) <= tol[:, None], axis=1)
-        if np.any(has_any):
-            ti = np.flatnonzero(has_any)
-            sub_i = np.ascontiguousarray(ii[ti, :k])
-            sub_d = np.ascontiguousarray(dd[ti, :k])
-            _sort_tol_runs(sub_i, sub_d, rids[ti], tol[ti])
-            ii[ti, :k] = sub_i
-            dd[ti, :k] = sub_d
+@njit(cache=True, nogil=True)
+def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, r0, r1, ic, bc):
+    """Thread-safe SIMD-tiled count of strict-inner (< dk - tol) and boundary-tied (|d2 - dk| <= tol) neighbours."""
+    nb, d, width = blocks.shape
+    buf = np.empty(width, np.float64)
+    for r in range(r0, r1):
+        lo = dk[r] - tol[r]
+        hi = dk[r] + tol[r]
+        qsp = q_sp[r] if has_sp else 0.0
+        a = 0
+        c = 0
+        for b in range(nb):
+            off = b * width
+            lim = min(width, nref - off)
+            if has_sp:
+                for t in range(width):
+                    buf[t] = sp_blocks[b, t] + qsp
+            else:
+                for t in range(width):
+                    buf[t] = 0.0
+            for h in range(d):
+                qv = query[r, h]
+                for t in range(width):
+                    df = blocks[b, h, t] - qv
+                    buf[t] += df * df
+            if off <= r < off + width:
+                buf[r - off] = np.inf
+            for t in range(lim):
+                v = buf[t]
+                if v < lo:
+                    a += 1
+                elif v <= hi:
+                    c += 1
+        ic[r] = a
+        bc[r] = c
 
-def _rank(ref, query, k, device, exclude_self, spread=None, isotropic_ties=False):
+
+@njit(cache=True, nogil=True)
+def _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, indptr, r0, r1, indices, d2_vals, is_bnd):
+    """Thread-safe SIMD-tiled fill of exact inner and boundary-tied CSR neighbour shells."""
+    nb, d, width = blocks.shape
+    buf = np.empty(width, np.float64)
+    for r in range(r0, r1):
+        lo = dk[r] - tol[r]
+        hi = dk[r] + tol[r]
+        qsp = q_sp[r] if has_sp else 0.0
+        p = indptr[r]
+        for b in range(nb):
+            off = b * width
+            lim = min(width, nref - off)
+            if has_sp:
+                for t in range(width):
+                    buf[t] = sp_blocks[b, t] + qsp
+            else:
+                for t in range(width):
+                    buf[t] = 0.0
+            for h in range(d):
+                qv = query[r, h]
+                for t in range(width):
+                    df = blocks[b, h, t] - qv
+                    buf[t] += df * df
+            if off <= r < off + width:
+                buf[r - off] = np.inf
+            for t in range(lim):
+                v = buf[t]
+                if v < lo:
+                    indices[p] = off + t
+                    d2_vals[p] = v
+                    is_bnd[p] = 0
+                    p += 1
+                elif v <= hi:
+                    indices[p] = off + t
+                    d2_vals[p] = dk[r]
+                    is_bnd[p] = 1
+                    p += 1
+
+
+
+
+def wilkinson_tol(sites, dk):
+    """Exact Wilkinson direct-difference floating-point tie tolerance on centered sites."""
+    gamma = (sites.shape[1] + 4) * np.finfo(np.float64).eps
+    sdk = np.sqrt(np.maximum(dk, 0.0))
+    return gamma * (2.0 * sdk * (2.0 * np.linalg.norm(sites, axis=1) + sdk) + dk)
+
+
+def tie_shells(sites, dk, tol, spread=None):
+    """Return exact CSR inner and Wilkinson boundary-tied neighbour shells (zero hash, CPU==CUDA)."""
+    sites = np.ascontiguousarray(sites, dtype=np.float64)
+    has_sp = spread is not None
+    sp_arr = np.ascontiguousarray(spread, dtype=np.float64) if has_sp else np.empty(0, dtype=np.float64)
+    blocks, sp_blocks = _pack_ref_blocks(sites, sp_arr if has_sp else None)
+    n = len(sites)
+    ic = np.zeros(n, dtype=np.int64)
+    bc = np.zeros(n, dtype=np.int64)
+    jobs = min(get_num_threads(), max(1, n // 128))
+    step = (n + jobs - 1) // jobs
+    if jobs == 1:
+        _count_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, 0, n, ic, bc)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            list(pool.map(
+                lambda r0: _count_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, r0, min(n, r0 + step), ic, bc),
+                range(0, n, step),
+            ))
+    indptr = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(ic + bc, out=indptr[1:])
+    nnz = int(indptr[n])
+    indices = np.empty(nnz, dtype=np.int32)
+    d2_vals = np.empty(nnz, dtype=np.float64)
+    is_bnd = np.empty(nnz, dtype=np.int8)
+    if jobs == 1:
+        _fill_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, indptr, 0, n, indices, d2_vals, is_bnd)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            list(pool.map(
+                lambda r0: _fill_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, indptr, r0, min(n, r0 + step), indices, d2_vals, is_bnd),
+                range(0, n, step),
+            ))
+    return indptr, indices, d2_vals, is_bnd, ic, bc
+
+
+def _rank(ref, query, k, device, exclude_self, spread=None):
     ref = np.ascontiguousarray(ref, dtype=np.float64)
     query = np.ascontiguousarray(query, dtype=np.float64)
     ref_spread = None if spread is None else np.ascontiguousarray(spread, dtype=np.float64)
@@ -655,16 +556,13 @@ def _rank(ref, query, k, device, exclude_self, spread=None, isotropic_ties=False
     dist = np.empty((len(query), k), dtype=np.float64)
     gamma = (ref.shape[1] + 4) * np.finfo(np.float64).eps
     extra = min(k + 1, available)
-    pack_cache = {}
     if device == "cpu":
         omit = np.arange(len(query)) if exclude_self else np.full(len(query), -1)
-        need = extra if isotropic_ties else k
+        need = k
         for start, part, ids in _cpu_candidates(ref, query, need, omit, ref_spread=ref_spread):
             rows = slice(start, start + len(part))
             q_sp = None if ref_spread is None else ref_spread[rows]
             ii, dd = _ordered(ref, part, ids, ref_spread, q_sp)
-            if isotropic_ties:
-                _apply_isotropic_ties(ref, ref_spread, part, q_sp, ii, dd, k, start, exclude_self, gamma, extra, pack_cache)
             idx[rows] = ii[:, :k]
             dist[rows] = np.sqrt(dd[:, :k])
         return idx, dist
@@ -674,7 +572,7 @@ def _rank(ref, query, k, device, exclude_self, spread=None, isotropic_ties=False
     # error bound, including both scores and both products. If unresolved,
     # re-rank the *whole* reference in a tiled direct-distance heap (also
     # resolves ties by ID without an O(n log n) full-row sort).
-    need = extra if isotropic_ties else k
+    need = k
     for start, block, ids in _cuda_candidates(ref, query, extra, exclude_self, ref_spread=ref_spread):
         target = slice(start, start + len(block))
         q_sp = None if ref_spread is None else ref_spread[target]
@@ -688,15 +586,13 @@ def _rank(ref, query, k, device, exclude_self, spread=None, isotropic_ties=False
                     rows = uncertain[lo:lo + len(part)]
                     q_u = None if q_sp is None else q_sp[rows]
                     ii[rows, :need], dd[rows, :need] = _ordered(ref, part, exact, ref_spread, q_u)
-        if isotropic_ties:
-            _apply_isotropic_ties(ref, ref_spread, block, q_sp, ii, dd, k, start, exclude_self, gamma, extra, pack_cache)
         idx[target] = ii[:, :k]
         dist[target] = np.sqrt(dd[:, :k])
     return idx, dist
 
 
 
-def _rank_dual(ref, query, k, device, exclude_self, spread, isotropic_ties=False):
+def _rank_dual(ref, query, k, device, exclude_self, spread):
     ref = np.ascontiguousarray(ref, dtype=np.float64)
     query = np.ascontiguousarray(query, dtype=np.float64)
     ref_spread = np.ascontiguousarray(spread, dtype=np.float64)
@@ -709,8 +605,7 @@ def _rank_dual(ref, query, k, device, exclude_self, spread, isotropic_ties=False
     dist_raw = np.empty((len(query), k), dtype=np.float64)
     gamma = (ref.shape[1] + 4) * np.finfo(np.float64).eps
     extra = min(k + 1, available)
-    need = extra if isotropic_ties else k
-    pack_cache = {}
+    need = k
     if device == "cpu":
         omit = np.arange(len(query)) if exclude_self else np.full(len(query), -1)
         for start, part, ids_sp, ids_raw in _cpu_candidates_dual(ref, query, need, omit, ref_spread):
@@ -718,9 +613,6 @@ def _rank_dual(ref, query, k, device, exclude_self, spread, isotropic_ties=False
             q_sp = ref_spread[rows]
             ii_sp, dd_sp = _ordered(ref, part, ids_sp, ref_spread, q_sp)
             ii_raw, dd_raw = _ordered(ref, part, ids_raw, None, None)
-            if isotropic_ties:
-                _apply_isotropic_ties(ref, ref_spread, part, q_sp, ii_sp, dd_sp, k, start, exclude_self, gamma, extra, pack_cache)
-                _apply_isotropic_ties(ref, None, part, None, ii_raw, dd_raw, k, start, exclude_self, gamma, extra, pack_cache)
             idx_sp[rows] = ii_sp[:, :k]
             dist_sp[rows] = np.sqrt(dd_sp[:, :k])
             idx_raw[rows] = ii_raw[:, :k]
@@ -748,9 +640,6 @@ def _rank_dual(ref, query, k, device, exclude_self, spread, isotropic_ties=False
                 for lo, part, exact in _cpu_candidates(ref, block[unc_raw], need, omit, ref_spread=None):
                     rows = unc_raw[lo:lo + len(part)]
                     ii_raw[rows, :need], dd_raw[rows, :need] = _ordered(ref, part, exact, None, None)
-        if isotropic_ties:
-            _apply_isotropic_ties(ref, ref_spread, block, q_sp, ii_sp, dd_sp, k, start, exclude_self, gamma, extra, pack_cache)
-            _apply_isotropic_ties(ref, None, block, None, ii_raw, dd_raw, k, start, exclude_self, gamma, extra, pack_cache)
         idx_sp[target] = ii_sp[:, :k]
         dist_sp[target] = np.sqrt(dd_sp[:, :k])
         idx_raw[target] = ii_raw[:, :k]
@@ -845,15 +734,15 @@ def query_knn(X_ref, X_query, k: int, device: str = "auto"):
     return _rank(X_ref, X_query, k, resolve_device(device), False)
 
 
-def compute_knn(X, k: int, device: str = "auto", spread=None, isotropic_ties: bool = False):
+def compute_knn(X, k: int, device: str = "auto", spread=None):
     """Leave the query itself out, not other rows with identical coordinates."""
-    return _rank(X, X, k, resolve_device(device), True, spread=spread, isotropic_ties=isotropic_ties)
+    return _rank(X, X, k, resolve_device(device), True, spread=spread)
 
 
-def compute_knn_dual(X, k: int, device: str = "auto", spread=None, isotropic_ties: bool = False):
+def compute_knn_dual(X, k: int, device: str = "auto", spread=None):
     """Compute spread-corrected and raw-Euclidean self-kNN in one distance pass."""
     dev = resolve_device(device)
     if spread is None:
-        res = _rank(X, X, k, dev, True, spread=None, isotropic_ties=isotropic_ties)
+        res = _rank(X, X, k, dev, True, spread=None)
         return res, res
-    return _rank_dual(X, X, k, dev, True, spread, isotropic_ties=isotropic_ties)
+    return _rank_dual(X, X, k, dev, True, spread)

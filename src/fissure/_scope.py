@@ -149,23 +149,23 @@ def contacts(sites, device, dimension, shell_width, spread=None):
     # reference width, Euclidean distances and serialization contract exactly
     # so query distances (measured without within-site spread) match frozen radii.
     if spread is None:
-        idx, dist = compute_knn(sites, capacity, device, spread=None, isotropic_ties=True)
+        idx, dist = compute_knn(sites, capacity, device, spread=None)
         width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
         graph_width = math.ceil(width.max())
         prediction = math.ceil(shell_width(dist, pilot, dimension)[0])
         needed = max(prediction, graph_width)
         if needed > capacity:
-            idx, dist = compute_knn(sites, needed, device, spread=None, isotropic_ties=True)
+            idx, dist = compute_knn(sites, needed, device, spread=None)
         frozen = dist[:, :prediction].copy()
     else:
-        (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread, isotropic_ties=True)
+        (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread)
         width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
         graph_width = math.ceil(width.max())
         if graph_width > capacity:
-            idx, dist = compute_knn(sites, graph_width, device, spread=spread, isotropic_ties=True)
+            idx, dist = compute_knn(sites, graph_width, device, spread=spread)
         prediction = math.ceil(shell_width(raw_dist, pilot, dimension)[0])
         if prediction > capacity:
-            _, raw_dist = compute_knn(sites, prediction, device, spread=None, isotropic_ties=True)
+            _, raw_dist = compute_knn(sites, prediction, device, spread=None)
         frozen = raw_dist[:, :prediction].copy()
     return (np.ascontiguousarray(idx[:, :graph_width]), dist[:, :graph_width],
             width, population, inverse, state, frozen)
@@ -204,4 +204,77 @@ def resolution(sites, count, first, radius2, width, population, inverse, state):
             cross = p @ ((dots * dots) @ unseen)
         direct = (p * f[rows]) @ (radius2[rows] ** 2)
         caps[rows] = np.sqrt(direct + max(0.0, unseen @ (change ** 2) + 2.0 * cross))
+    return caps
+
+
+def resolution_shell(sites, count, indptr, indices, d2_vals, radius2, tol, width, population, inverse, state):
+    """Zero-hash vectorized uniform first-shell expectation of resolution cap (exact O(nnz_0 * d))."""
+    n, d = sites.shape
+    caps = np.empty(n)
+    eta = 2.0 * inverse
+    gain = np.exp(gammaln(population + eta) - gammaln(population) - gammaln(1.0 + eta))
+    f = width / (population - 1.0)
+    # Build row-normalized CSR A0 of tied nearest neighbours (d2 <= radius2 + tol) once!
+    hi0 = radius2 + tol
+    row_of_edge = np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr))
+    keep = d2_vals <= hi0[row_of_edge]
+    a0_rows = row_of_edge[keep]
+    a0_cols = indices[keep]
+    deg0 = np.bincount(a0_rows, minlength=n)
+    # Guarantee every row has >= 1 nearest neighbour (fallback to first CSR entry if numerical edge)
+    miss_r = np.flatnonzero(deg0 == 0)
+    if len(miss_r):
+        a0_rows = np.concatenate((a0_rows, miss_r))
+        a0_cols = np.concatenate((a0_cols, indices[indptr[miss_r]]))
+        deg0 = np.bincount(a0_rows, minlength=n)
+    A0 = sp.csr_matrix((1.0 / deg0[a0_rows], (a0_rows, a0_cols)), shape=(n, n))
+    # Precompute uniform mean of first-shell neighbours for every site (O(nnz_0 * d))
+    full_mask = (deg0 == n - 1)
+    if full_mask.all():
+        mean_nbr_all = (sites.sum(axis=0, keepdims=True) - sites) / max(1, n - 1)
+    else:
+        mean_nbr_all = A0 @ sites
+    order = np.argsort(state, kind="stable")
+    for rows in np.split(order, np.cumsum(np.bincount(state))[:-1]):
+        p = count[rows] / count[rows].sum()
+        original = sites[rows]
+        center = p @ original
+        x = original - center
+        unseen = p * (1.0 - f[rows]) * gain[rows]
+        # Exact E_j[(||x_i||^2 - ||x_j||^2)^2] using 1D scalar moments of r2_j = ||sites[j] - center||^2!
+        # Note: A0 may reference sites in the same state (or rare boundary); compute r2 on all sites lazily only for needed cols!
+        A0_sub = A0[rows]
+        used_cols = np.unique(A0_sub.indices)
+        r2_all = np.zeros(n, dtype=np.float64)
+        x_used = sites[used_cols] - center
+        r2_all[used_cols] = np.einsum("ij,ij->i", x_used, x_used)
+        r2_i = np.einsum("ij,ij->i", x, x)
+        m1_r2 = A0_sub @ r2_all
+        m2_r2 = A0_sub @ (r2_all * r2_all)
+        change2_mean = r2_i * r2_i - 2.0 * r2_i * m1_r2 + m2_r2
+        # Exact cross = sum_i unseen[i] * E_j[(x_i - x_j)^T Cov (x_i - x_j)]
+        #             = sum_i unseen[i] * (q_i - 2 (Cov x_i) . (mu_nbr_i - center) + E_j[q_j])!
+        mu_nbr = mean_nbr_all[rows] - center
+        if d <= len(x):
+            cov = (x.T * p) @ x
+            Cx = x @ cov
+            q_i = np.einsum("ij,ij->i", x, Cx)
+            q_all = np.zeros(n, dtype=np.float64)
+            q_all[used_cols] = np.einsum("ij,ij->i", x_used, x_used @ cov)
+            cross = float(unseen @ (q_i - 2.0 * np.einsum("ij,ij->i", Cx, mu_nbr) + (A0_sub @ q_all)))
+        else:
+            # Cov = X^T diag(p) X -> for any vector v, v^T Cov v = ||sqrt(p) (X v)||^2!
+            # Avoid O(d^2) by projecting via X: Cx_row = (x @ x.T) * p @ x!
+            # For u in used_cols: q_all[u] = sum_k p_k (x_k . x_u)^2!
+            G_xx = x @ x.T
+            q_i = (G_xx * G_xx) @ p
+            G_xm = x @ mu_nbr.T
+            term_mid = np.einsum("ij,ij,i->j", G_xx, G_xm, p)
+            # q_all[used_cols] via chunked matmul to stay O(n * len(rows)) memory
+            G_xu = x @ x_used.T
+            q_all = np.zeros(n, dtype=np.float64)
+            q_all[used_cols] = (G_xu * G_xu).T @ p
+            cross = float(unseen @ (q_i - 2.0 * term_mid + (A0_sub @ q_all)))
+        direct = (p * f[rows]) @ (radius2[rows] ** 2)
+        caps[rows] = np.sqrt(direct + max(0.0, float(unseen @ change2_mean) + 2.0 * cross))
     return caps
