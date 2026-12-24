@@ -578,6 +578,10 @@ def test_finer_than_canonical_cut_packed_quadrature_bounded(monkeypatch, tmp_pat
     from fissure import _support as support
 
     monkeypatch.setattr(support, "CAPACITY", 64)
+    import fissure as _fm
+    if getattr(_fm, "_BACKEND", "python") == "native":
+        from fissure._native import _support as _nsup
+        monkeypatch.setattr(_nsup, "CAPACITY", 64)
     rng = np.random.default_rng(31)
     X = np.vstack([
         rng.standard_normal((180, 2)),
@@ -1008,19 +1012,19 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
         parts.append(center + rng.standard_normal((900, 10)).astype(np.float32))
     X = np.vstack(parts)
 
-    m_ser = Fissure(device="cpu")._fit_impl(X, _allow_parallel=False)
+    m_ser = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=False)
 
     # 1. sys.frozen skip falls back cleanly without spawning pool
     _core._shutdown_pool_client()
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    m_frz = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    m_frz = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
     assert np.array_equal(m_ser.labels_, m_frz.labels_)
     monkeypatch.delattr(sys, "frozen", raising=False)
 
     # 2. Broken sys.executable falls back cleanly to serial
     for bad_exe in ("/nonexistent/python_binary_fissure_test", None):
         monkeypatch.setattr(_core.sys, "executable", bad_exe)
-        m_boot_fb = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+        m_boot_fb = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
         assert np.array_equal(m_ser.labels_, m_boot_fb.labels_)
     monkeypatch.undo()
     _core._shutdown_pool_client()
@@ -1036,7 +1040,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
 
     monkeypatch.setattr(_core.subprocess, "Popen", _stalling_popen)
     t0 = time.perf_counter()
-    m_to = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    m_to = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
     dt = time.perf_counter() - t0
     monkeypatch.undo()
     _core._shutdown_pool_client()
@@ -1045,7 +1049,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
     assert np.array_equal(m_ser.labels_, m_to.labels_)
 
     # 4. Byte-exact parallel parity + 0 fd growth after first-fit persistent socketpair + 0 /dev/shm leak
-    m_par1 = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    m_par1 = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
     assert np.array_equal(m_ser.labels_, m_par1.labels_)
     assert np.array_equal(m_ser.linkage_, m_par1.linkage_)
     for k in (1, 2, 4, m_ser.n_clusters_, m_ser.stats_["n_candidates"]):
@@ -1056,7 +1060,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
 
     fds_before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
     shm_before = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
-    m_par2 = Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
+    m_par2 = _core.Fissure(device="cpu")._fit_impl(X, _allow_parallel=True)
     assert np.array_equal(m_ser.labels_, m_par2.labels_)
     fds_after = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
     shm_after = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
@@ -1083,7 +1087,7 @@ def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch)
     monkeypatch.setattr(_core, "_send_frame", _boom_on_task)
     try:
         try:
-            Fissure(device="cpu")._fit_impl(X_big, _allow_parallel=True)
+            _core.Fissure(device="cpu")._fit_impl(X_big, _allow_parallel=True)
         except KeyboardInterrupt:
             pass
     finally:
@@ -1150,6 +1154,10 @@ def test_v0100_packed_predict_proba_novelty_unbiased(monkeypatch):
 
     monkeypatch.setattr(_knn, "CAPACITY", 256)
     monkeypatch.setattr(_support, "CAPACITY", 256)
+    import fissure as _fm
+    if getattr(_fm, "_BACKEND", "python") == "native":
+        from fissure._native import _support as _nsup
+        monkeypatch.setattr(_nsup, "CAPACITY", 256)
 
     rng = np.random.default_rng(9202)
     X_fit = rng.standard_normal((2000, 16)).astype(np.float32)
@@ -1302,6 +1310,10 @@ def test_failed_refit_preserves_multi_component_predictor(monkeypatch, failure):
             raise KeyboardInterrupt
 
         monkeypatch.setattr(_core, "graph", interrupt)
+        import fissure as _fmod
+        if getattr(_fmod, "_BACKEND", "python") == "native":
+            from fissure._native import _core as _ncore
+            monkeypatch.setattr(_ncore, "contacts", interrupt)
     with pytest.raises(failure):
         model.fit(bad)
     monkeypatch.undo()
@@ -1524,12 +1536,12 @@ def test_parallel_pool_abort_kills_busy_workers_without_hang(monkeypatch):
     rng = np.random.default_rng(1501)
     X_warm = np.vstack([rng.normal(0.0, 1.0, (4500, 8)), rng.normal([1000.0] + [0.0] * 7, 1.0, (4500, 8))]).astype(np.float32)
     X_slow = np.vstack([rng.normal(0.0, 1.0, (24000, 32)), rng.normal([1000.0] + [0.0] * 31, 1.0, (24000, 32))])
-    m_ser = Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
+    m_ser = _core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
     orig_send = _core._send_frame
 
     for mode, expected_exc in (("interrupt", KeyboardInterrupt), ("worker_error", ValueError)):
         _core._shutdown_pool_client()
-        Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+        _core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
         pool_pid = _core._POOL_CLIENT._proc.pid
         isolated = os.getpgid(pool_pid) == pool_pid
         cpath = Path(f"/proc/{pool_pid}/task/{pool_pid}/children")
@@ -1556,7 +1568,7 @@ def test_parallel_pool_abort_kills_busy_workers_without_hang(monkeypatch):
         monkeypatch.setattr(_core, "_send_frame", _wrapped)
         try:
             with pytest.raises(expected_exc):
-                Fissure(device="cpu")._fit_impl(X_slow, _allow_parallel=True)
+                _core.Fissure(device="cpu")._fit_impl(X_slow, _allow_parallel=True)
             dt = time.monotonic() - t0[0]
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
@@ -1573,7 +1585,7 @@ def test_parallel_pool_abort_kills_busy_workers_without_hang(monkeypatch):
                 pass
         assert dt < 1.0 and not rem and isolated and not _pg_alive(pool_pid), f"{mode}: dt={dt:.2f}s orphans={rem} isolated={isolated}"
 
-    assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+    assert np.array_equal(_core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
     _core._shutdown_pool_client()
 
 
@@ -1584,9 +1596,9 @@ def test_parallel_pool_fork_safety():
 
     rng = np.random.default_rng(1502)
     X_warm = np.vstack([rng.normal(0.0, 1.0, (4500, 8)), rng.normal([1000.0] + [0.0] * 7, 1.0, (4500, 8))]).astype(np.float32)
-    m_ser = Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
+    m_ser = _core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=False)
     _core._shutdown_pool_client()
-    Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+    _core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
     child = os.fork()
     if child == 0:
         time.sleep(7.0)
@@ -1603,7 +1615,7 @@ def test_parallel_pool_fork_safety():
         os.waitpid(child, 0)
     assert dt < 1.5, f"Parent pool shutdown hung {dt:.2f}s while forked child was alive"
 
-    Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
+    _core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True)
     parent_client, parent_proc = _core._POOL_CLIENT, _core._POOL_CLIENT._proc
     _core._POOL_LOCK.acquire()
     try:
@@ -1614,7 +1626,7 @@ def test_parallel_pool_fork_safety():
                 parent_client.close(force=True)
                 assert _core._POOL_LOCK.acquire(blocking=False)
                 _core._POOL_LOCK.release()
-                assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+                assert np.array_equal(_core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
                 _core._shutdown_pool_client()
                 os._exit(0)
             except BaseException:
@@ -1623,7 +1635,7 @@ def test_parallel_pool_fork_safety():
         _core._POOL_LOCK.release()
     _, status = os.waitpid(child2, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 and parent_proc.poll() is None
-    assert np.array_equal(Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
+    assert np.array_equal(_core.Fissure(device="cpu")._fit_impl(X_warm, _allow_parallel=True).labels_, m_ser.labels_)
     _core._shutdown_pool_client()
 
 def test_v0120_smalln_khintchine_gabriel_noise_recovery():

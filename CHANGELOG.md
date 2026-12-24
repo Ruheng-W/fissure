@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.13.0] - 2026-12-23
+
+### Added
+- **Zero-OpenMP C++20 native CPU core (`csrc/`, `src/fissure/_native/`):** Multi-ISA x86-64 builds (baseline, `x86-64-v3` AVX2/FMA, `x86-64-v4` AVX-512) and ARM64 SIMD compiled with `-std=c++20 -O3 -ffp-contract=off -fno-math-errno -fno-trapping-math` and zero OpenMP dependency. Includes exact zero-column pruning, parallel blocked WY Householder QR, and recursive logarithmic-scale Schur peeling (`peel_triangle`) in `csrc/spectrum.hpp`, delivering 1.1–6.4× speedups and 1.3–4.1× lower RSS on 8-core CPU (`packer` 34.28 → 5.39 s, `pbmc68k` 10.97 → 2.77 s, `wide 20.8k × 2,000` rank-deficient 53.48 → 26.56 s at 4.0× lower RSS, `NMF-20 3k × 2,000` warmed 9.24 → 9.43 s at 1.9× lower RSS, `low-rank 8k × 2,000` 20.57 → 7.60 s, `low-rank 3k × 2,000` 9.83 → 8.82 s).
+- **Zero-PyTorch CUDA Driver/PTX GPU backend (`gpu/kernels.cu`, `csrc/gpu_kernels.inc`, `csrc/gpu.hpp`):** Loads `libcuda` dynamically and runs embedded PTX directly without importing `torch` or `numba`, cutting L4 host `VmHWM` 6.0–8.4× (`4,385 → 519 MB` on `pbmc68k`, `4,474 → 745 MB` on `1M × 50`), cutting H100 host `VmHWM` 2.1–8.4× (`nested_10M` `8.57 → 2.39 GB`), cutting device VRAM above CUDA context nearly in half (`0.304 → 0.155–0.220 GB` from `68k` to `10M`), and speeding up L4 runs 2.7–8.1× and H100 runs 1.1–5.6×.
+- **Cross-platform `cibuildwheel` packaging & lean dependencies:** Core `dependencies` reduced to `numpy>=1.23` and `scipy>=1.10`; `numba>=0.57` moved to optional `fissure-cluster[fallback]`. Added `MANIFEST.in` (`csrc/` + `gpu/` in sdist, zero binaries in sdist), pure C-ABI `py3-none-<platform>` wheel tags, and `tests/test_native.py` (22 native kernel, categorical QR rank parity, invariance, and CPU/CUDA bit-exactness tests).
+
+### Changed
+- **Quality freeze to v0.12.0:** Exact label and linkage agreement verified across 74/74 open representations, 225/225 planted multi-column categorical tables (blocked Householder QR rank in `csrc/spectrum.hpp`), 0/78 single-category one-hot nulls across CPU and L4, 67/67 CPU == CUDA bit-exact, and 110 CUDA / 108 CPU native + 87 fallback tests passing.
+- **Zero-copy input reference:** Fitted native models retain a read-only reference to the caller's input matrix to avoid duplicating large arrays; mutating the fitted input matrix in place causes `predict()` / `predict_proba()` to raise `ValueError`.
+- **Documentation cleanups (`METHOD.md`):** Fixed 22 inline math formulas for clean GitHub rendering, corrected `b_m` global-centre wording, and tightened the small-N (`150..1,200`) and piecewise-linear penalty description.
+
+### Known limitations
+- Open sensitive-constant targets in the scale-gradient residualization (`0.5 * rank` and rate `2.0` in `_adjusted_scale_distance`) remain unchanged and tracked for the next release.
+
 ## [0.12.0] - 2026-12-23
 
 ### Added

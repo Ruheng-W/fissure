@@ -10,8 +10,12 @@ import numpy as np
 from scipy import sparse
 from scipy.stats import rankdata
 
-from ._core import Fissure
-from ._knn import resolve_device
+from . import Fissure
+from . import _BACKEND
+if _BACKEND == 'native':
+    from ._native._device import resolve_device
+else:
+    from ._knn import resolve_device
 
 
 def _representation(adata: Any, use_rep: Optional[str]) -> dict:

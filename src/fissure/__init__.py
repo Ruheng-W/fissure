@@ -1,7 +1,41 @@
 """FISSURE: Zero-Tuning Multiscale Statistical-Flow Hierarchical Clustering."""
 
-from ._core import Fissure, fissure
+from __future__ import annotations
+
+import os
+
+__version__ = "0.13.0"
+
+
+def _use_native() -> bool:
+    mode = os.environ.get("FISSURE_BACKEND", "auto").strip().lower()
+    if mode == "python":
+        return False
+    from ._native import available
+    if mode == "native":
+        if not available():
+            raise ImportError(
+                "FISSURE_BACKEND=native requested, but the compiled native library is unavailable."
+            )
+        return True
+    return available()
+
+
+if _use_native():
+    from ._native._core import Fissure, fissure
+    _BACKEND = "native"
+else:
+    try:
+        from ._core import Fissure, fissure
+    except ModuleNotFoundError as exc:
+        if exc.name == "numba":
+            raise ImportError(
+                "The pure-Python FISSURE fallback requires numba. "
+                "Install it with: pip install 'fissure-cluster[fallback]'"
+            ) from exc
+        raise
+    _BACKEND = "python"
+
 from . import tl
 
-__version__ = "0.12.0"
 __all__ = ["Fissure", "fissure", "tl", "__version__"]

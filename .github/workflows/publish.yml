@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: Build & Publish FISSURE to PyPI
 
 on:
   release:
@@ -6,36 +6,67 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build distribution
+  build_sdist:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build sdist and wheel
-        run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
-          twine check --strict dist/*
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -W error -m build --sdist
+      - run: twine check --strict dist/*
       - uses: actions/upload-artifact@v4
         with:
-          name: python-package-distributions
-          path: dist/
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build_wheels:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archs: x86_64
+          - os: ubuntu-24.04-arm
+            archs: aarch64
+          - os: macos-15
+            archs: arm64
+          - os: macos-15-intel
+            archs: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v2.23.3
+        env:
+          # Pure C-ABI ctypes wheel tagged py3-none-<platform>: one wheel per OS/arch covers Python 3.9-3.15+
+          CIBW_BUILD: "cp312-*"
+          CIBW_ARCHS_LINUX: ${{ matrix.archs }}
+          CIBW_ARCHS_MACOS: ${{ matrix.archs }}
+          CIBW_SKIP: "*-musllinux_* pp* *-manylinux_i686"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          CIBW_BEFORE_ALL_LINUX: "dnf install -y clang || yum install -y clang || true"
+          CIBW_TEST_COMMAND: >
+            python -c "import sys, numpy as np, fissure; assert fissure._BACKEND == 'native'; X = np.vstack([np.random.default_rng(0).standard_normal((150, 10)), np.random.default_rng(1).standard_normal((150, 10)) + 8.0]).astype(np.float32); m = fissure.Fissure(device='cpu').fit(X); assert m.n_clusters_ == 2; assert 'torch' not in sys.modules and 'numba' not in sys.modules"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheels-${{ matrix.os }}-${{ matrix.archs }}
+          path: wheelhouse/*.whl
 
   publish:
-    name: Publish to PyPI
-    needs: build
+    if: github.event_name == 'release'
+    needs: [build_sdist, build_wheels]
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/fissure-cluster
+    environment: pypi
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: python-package-distributions
-          path: dist/
+          path: dist-all
+          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-all
