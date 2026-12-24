@@ -244,7 +244,7 @@ def _jumps(x, ip, ids, weights, count):
     # so a sparse starburst tip cannot inflate the global clock by orders of magnitude.
     if active == 0:
         return variance, 1.0
-    order = np.argsort(ratio[:active])
+    order = np.argsort(ratio[:active], kind="stable")
     total = 0.0
     for t in range(active):
         total += deg_arr[order[t]]

@@ -37,9 +37,7 @@ extern "C" i64 fissure_span(const Source* s, const u32* rows, i64 n, double* val
   i64 rank = -1;
   guard([&] {
     Buffer<double> basis;
-    rank = span(n, s->d, [&](i64 a, i64 b, double* x) {
-      for (i64 i = a; i < b; ++i) load_normalized(*s, rows[i], x + (i - a) * s->d);
-    }, value, basis, threads);
+    rank = span(n, s->d, [&](i64 a, i64 b, double* x) { load_rows(*s, b - a, [&](i64 t) { return rows[a + t]; }, x); }, value, basis, threads);
     if (basis.size()) std::copy_n(basis.data(), basis.size(), axes);
   });
   return rank;

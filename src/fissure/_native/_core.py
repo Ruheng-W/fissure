@@ -401,14 +401,9 @@ def _read(array, rows):
     return np.ascontiguousarray(block.toarray() if hasattr(block, "toarray") else block, dtype=np.float64)
 
 
-def _memory(sites, d, graphs):
-    """Working memory in bytes of a fit, for scheduling: its graph, its matrices, one tile of packed rows.
-
-    The graph counts by half in what a fit needs and once in the room for all:
-    so two graphs of full size may be at work. While one is cut into proposals,
-    mostly on one thread, the other keeps the processors busy.
-    """
-    return 2800 * graphs * sites + 64 * d * np.minimum(sites, d) + np.minimum(4 * sites * d, _TILE)
+def _memory(sites, d):
+    """Working memory in bytes of a fit, for scheduling: its graph, its matrices, one tile of packed rows."""
+    return 2800 * sites + 64 * d * np.minimum(sites, d) + np.minimum(4 * sites * d, _TILE)
 
 
 def _side_by_side(work, need, room):
@@ -587,8 +582,7 @@ class Fissure:
 
     def _raw(self, centres):
         """Undo the normalization of a few points."""
-        with np.errstate(over='ignore', invalid='ignore'):
-            return (centres + self._mean_) * self._scale_ + self._origin_
+        return (centres + self._mean_) * self._scale_ + self._origin_
 
     def _report(self, n, candidates, tested, z, tree, mass, centres, scores, components=None):
         """Record the leaves, their hierarchy and the frozen reference labels."""
@@ -619,9 +613,11 @@ class Fissure:
             children[c]._device_resolved_ = self._device_resolved_
             children[c]._fit(array, rows if index is None else index[rows])
 
-        # The peak stays near that of one connected table.
+        # Room for one connected table and the graph of a second: while one is cut
+        # into proposals, mostly on one thread, the other keeps the processors busy.
         d = array.shape[1]
-        _side_by_side(fit, _memory(np.minimum(np.diff(start), CAPACITY), d, 0.5), _memory(CAPACITY, d, 1.0))
+        room = _memory(CAPACITY, d) + _memory(CAPACITY, 1) + _TILE
+        _side_by_side(fit, _memory(np.minimum(np.diff(start), CAPACITY), d), room)
         leaf_maps, tree, mass, centres_raw, scores, cand_maps, cand_joins, cand_margins, cand_raw = _compose_components(
             children, self._origin_, self._scale_, self._mean_
         )
@@ -638,12 +634,11 @@ class Fissure:
             rows = item[start[c]:start[c + 1]]
             self.labels_[rows] = leaf_maps[c][child.labels_]
             if cand_joins is not None:
-                fine = child.labels_ if child._candidate_labels is None else child._candidate_labels
-                self._candidate_labels[rows] = cand_maps[c][fine]
+                fine = cand_maps[c][child.labels_ if child._candidate_labels is None else child._candidate_labels]
+                self._candidate_labels[rows] = fine
+                _native.serial("fissure_least", len(rows), rows, owner, fine.astype(np.int32), self._candidate_labels_ref)
             # The observations' own labels are kept once, at the top.
             child.labels_ = child._candidate_labels = None
-        if cand_joins is not None:
-            np.minimum.at(self._candidate_labels_ref, owner, self._candidate_labels)
         self._is_megascale |= any(c._is_megascale for c in children)
         self._children, self._cc_labels_ref = children, component
         self._cc_leaf_maps, self._cc_cand_maps = leaf_maps, cand_maps

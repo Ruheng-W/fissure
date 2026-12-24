@@ -103,7 +103,6 @@ struct PairGeometry {
   double conductance;  // energy crossing the boundary
   double perimeter;    // best aligned contour per unit of transported charge
   double mass;         // harmonic volume of the pair
-  double persist;      // two-state walk persistence
 };
 
 class Pair {
@@ -115,6 +114,25 @@ class Pair {
   // result depends on how many members there are.
   PairGeometry evaluate(const i32* left, i64 lefts, const i32* right, i64 rights, int threads) {
     plan(left, lefts, right, rights);
+    alone_ = false;
+    return measure(threads);
+  }
+
+  // One block against all others that conduct, taken together as one conductor
+  // without end. The walk starts anywhere in the block and leaves through its
+  // contacts with them; what lies beyond the mouth does not matter.
+  PairGeometry mouth(const i32* block, i64 blocks, const u8* conducts, int threads) {
+    plan(block, blocks, nullptr, 0);
+    for (i64 b = 0; b < g_.k; ++b) {
+      if (conducts[b] && !side_[static_cast<std::size_t>(b)]) side_[static_cast<std::size_t>(b)] = 2;
+    }
+    alone_ = true;
+    if (exit_.size() < static_cast<std::size_t>(n_)) exit_.resize(static_cast<std::size_t>(n_));
+    return measure(threads);
+  }
+
+ private:
+  PairGeometry measure(int threads) {
     PairGeometry out{};
     lost_ = false;
     Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
@@ -124,14 +142,13 @@ class Pair {
       const double value = solve(me);
       if (lost_) return;
       const double perimeter = contour(me, mass, 1.0 + value);
-      if (!rank) out = {value, conductance_, perimeter, mass, 1.0 - cross_ / mass};
+      if (!rank) out = {value, conductance_, perimeter, mass};
     });
-    for (i64 b = 0; b < pieces_; ++b) side_[static_cast<std::size_t>(piece_[b])] = 0;
+    std::fill(side_.begin(), side_.end(), u8{0});
     if (lost_) throw std::domain_error("The connected diffusion operator lost positive curvature.");
     return out;
   }
 
- private:
   struct Segment {  // rows [lo, hi) of one proposal; row t is site base + t
     i64 lo, hi, base;
     i32 piece, side;
@@ -195,7 +212,7 @@ class Pair {
       std::array<double, kSums> t{};
       for (i64 row = e.lo; row < e.hi; ++row) {
         const i64 i = e.base + row;
-        double volume = 0.0, total = 0.0, across = 0.0;
+        double volume = 0.0, total = 0.0, across = 0.0, area = 0.0;
         for (i64 c = g_.near[i]; c < g_.near[i + 1]; ++c) {
           const u8 part = side_[g_.block[c]];
           if (!part) continue;
@@ -203,15 +220,16 @@ class Pair {
           total += g_.heat[c];
           if (part == e.side + 1) continue;
           across += g_.heat[c];
-          t[3] += g_.weight[c];
-          t[4] += g_.area[c];
+          area += g_.area[c];
         }
+        if (alone_) exit_[static_cast<std::size_t>(row)] = area;
         volume_[row] = volume;
         s_[row] = total;
         boundary_[row] = across;
         t[0] += volume;
         t[1] += total;
         t[2] += across;
+        t[3] += area;
       }
       sums_[0][static_cast<std::size_t>(q)] = t;
     });
@@ -219,10 +237,9 @@ class Pair {
     const auto volume = by_side(0, 0), heat = by_side(0, 1);
     const double conductance = by_side(0, 2)[0];
     if (!me.rank) {
-      heat_ = heat;
+      heat_ = {heat[0], alone_ ? 1.0 : heat[1]};
       conductance_ = conductance;
-      cross_ = by_side(0, 3)[0];
-      cut_ = by_side(0, 4)[0];
+      cut_ = by_side(0, 3)[0];
       coarsen();
     }
     const double root = std::sqrt(conductance);
@@ -237,7 +254,7 @@ class Pair {
       }
     });
     me.barrier.wait();
-    return volume[0] * volume[1] / (volume[0] + volume[1]);
+    return alone_ ? volume[0] : volume[0] * volume[1] / (volume[0] + volume[1]);
   }
 
   // Soft modes of a merged block are nearly constant on its proposals. In
@@ -248,16 +265,18 @@ class Pair {
   // directions (one constant per side, both inside Z) alone.
   void coarsen() {
     coarse_.clear();
-    if (pieces_ == 2) return;
+    if (lefts_ <= 1 && pieces_ - lefts_ <= 1) return;
     const std::size_t m = static_cast<std::size_t>(pieces_);
     std::vector<double> degree(m, 0.0), across(m, 0.0), g(m * m);
     auto side = [&](std::size_t a) { return static_cast<i64>(a) >= lefts_; };
     for (std::size_t a = 0; a < m; ++a) {
-      for (std::size_t b = 0; b < m; ++b) {
-        const double f = g_.flow[static_cast<std::size_t>(piece_[a] * g_.k + piece_[b])];
-        g[a * m + b] = f;
-        degree[a] += f;
-        if (side(a) != side(b)) across[a] += f;
+      const double* flow = g_.flow.data() + piece_[a] * g_.k;
+      for (std::size_t b = 0; b < m; ++b) g[a * m + b] = flow[piece_[b]];
+      for (i64 b = 0; b < g_.k; ++b) {
+        const u8 part = side_[static_cast<std::size_t>(b)];
+        if (!part) continue;
+        degree[a] += flow[b];
+        if (part != (side(a) ? 2 : 1)) across[a] += flow[b];
       }
     }
     for (std::size_t a = 0; a < m; ++a) {
@@ -319,13 +338,19 @@ class Pair {
     const std::array<double, 2> heat = heat_;
 
     each(me, [&](const Segment& e, i64 q) {
-      for (i64 i = e.lo; i < e.hi; ++i) r[i] = inverse[i] * (current_[i] - boundary_[i]);
-      put(sums_[0][static_cast<std::size_t>(q)], dot(root + e.lo, r + e.lo, e.hi - e.lo), dot(column + e.lo, root + e.lo, e.hi - e.lo), 0.0);
+      double size = 0.0;
+      for (i64 i = e.lo; i < e.hi; ++i) {
+        const double in = inverse[i] * current_[i], out = inverse[i] * boundary_[i];
+        r[i] = in - out;
+        size += in * in + out * out;
+      }
+      put(sums_[0][static_cast<std::size_t>(q)], dot(root + e.lo, r + e.lo, e.hi - e.lo), dot(column + e.lo, root + e.lo, e.hi - e.lo), size);
     });
     me.barrier.wait();
     // Along the null direction of one side, sqrt(d_i / D), a vector has the
     // component (sum of root * vector) / D times root.
     const std::array<double, 2> excess = by_side(0, 0), null_column = by_side(0, 1);
+    const double size = over_all(0, 2);
     each(me, [&](const Segment& e, i64 q) {
       const double c = excess[static_cast<std::size_t>(e.side)] / heat[static_cast<std::size_t>(e.side)];
       for (i64 i = e.lo; i < e.hi; ++i) {
@@ -336,7 +361,9 @@ class Pair {
     });
     me.barrier.wait();
     double rr = over_all(1, 0);
-    const double tolerance = kEps * rr;
+    // The right side is a difference, known to the rounding of its two terms.
+    // Between single sites it vanishes: all the resistance is their contact.
+    const double tolerance = kEps * std::max(rr, kEps * size);
     double rho = rr + correct(1, 1, t, y);  // energy of the corrected residual
     auto advance = [&](double keep, const std::array<double, 2>& drift) {
       each(me, [&](const Segment& e, i64) {
@@ -420,6 +447,7 @@ class Pair {
       sort_values(x_.data(), n_, from, to);
       if (from != order_.data()) order_.swap(other_);
       between_.assign(static_cast<std::size_t>(spans_ * spans_), 0.0);
+      ground_.assign(static_cast<std::size_t>(spans_), 0.0);
       next_.store(0, std::memory_order_relaxed);
     }
     me.barrier.wait();
@@ -431,6 +459,7 @@ class Pair {
         level[t] = x_[row];
         charge[t] = current_[row];
         weight[t] = volume_[row];
+        if (alone_) boundary_[t] = exit_[row];
       }
       for (i64 row = e.lo; row < e.hi; ++row) inverse_[row] = static_cast<double>(e.base + row);
     });
@@ -450,24 +479,32 @@ class Pair {
     me.barrier.wait();
     if (me.rank) return 0.0;
 
-    // Contacts from spans before q to spans after q.
+    // Contacts from spans before q to spans after q. The ground comes before all.
     std::vector<double> over(static_cast<std::size_t>(spans_), 0.0);
-    for (i64 a = 0; a < spans_; ++a) {
+    auto pass = [&](const double* from, i64 after) {
       double beyond = 0.0;
-      for (i64 q = spans_; q-- > a + 1;) {
+      for (i64 q = spans_; q-- > after;) {
         over[static_cast<std::size_t>(q)] += beyond;
-        beyond += between_[static_cast<std::size_t>(a * spans_ + q)];
+        beyond += from[q];
       }
-    }
+    };
+    if (alone_) pass(ground_.data(), 0);
+    for (i64 a = 0; a < spans_; ++a) pass(between_.data() + a * spans_, a + 1);
     double* suffix = column_.data();
     double behind = 0.0, carried = 0.0, transported = 0.0, prefix = 0.0, best = cut_;
     for (i64 t = n_ - 1; t-- > 0;) suffix[t] = behind += weight[t + 1];
+    if (alone_) {
+      // The ground lies at zero, takes the whole current and has no end.
+      carried = -1.0;
+      transported = level[0];
+      prefix = kInf;
+    }
     for (i64 t = 0; t + 1 < n_; ++t) {
       carried += charge[t];
       prefix += weight[t];
       const double width = level[t + 1] - level[t], square = carried * carried;
       transported += square * width;
-      const double alignment = square * square * mass / (prefix * suffix[t] / (prefix + suffix[t]));
+      const double alignment = square * square * mass / (suffix[t] / (1.0 + suffix[t] / prefix));
       if (width > 0.0 && alignment > 0.0) best = std::min(best, (s_[t] + over[static_cast<std::size_t>(t / kSpan)]) / alignment);
     }
     return best / (transported / resistance);
@@ -485,6 +522,10 @@ class Pair {
     double* row = between_.data() + q * spans_;
     for (i64 i = lo; i < hi; ++i) {
       const i64 u = site_of(i);
+      if (alone_) {
+        head[i - lo] = boundary_[static_cast<std::size_t>(i)];
+        ground_[static_cast<std::size_t>(q)] += boundary_[static_cast<std::size_t>(i)];
+      }
       for (i64 p = g_.ptr[u]; p < g_.ptr[u + 1]; ++p) {
         const i64 j = rank_[g_.col[p]];
         if (j < 0 || (j >= lo && j <= i)) continue;
@@ -518,8 +559,8 @@ class Pair {
   Buffer<i32> rank_;
   std::vector<u8> side_;
   i64 n_ = 0, pieces_ = 0, lefts_ = 0, spans_ = 0;
-  bool lost_ = false;
-  double conductance_ = 0.0, cross_ = 0.0, cut_ = 0.0;
+  bool lost_ = false, alone_ = false;
+  double conductance_ = 0.0, cut_ = 0.0;
   std::array<double, 2> heat_{};
   std::atomic<i64> next_{0};
   std::vector<i32> piece_;
@@ -527,7 +568,7 @@ class Pair {
   std::vector<i64> load_;
   std::vector<std::array<double, kSums>> sums_[2];
   std::vector<double> coarse_, lift_;
-  std::vector<double> volume_, current_, boundary_, root_, inverse_, column_, r_, p_, s_, x_, between_;
+  std::vector<double> volume_, current_, boundary_, root_, inverse_, column_, r_, p_, s_, x_, between_, exit_, ground_;
   std::vector<std::pair<u64, i32>> order_, other_;
 };
 
@@ -536,19 +577,17 @@ class Solver {
  public:
   Solver(const Csr& g, const double* v, const i32* label, i64 k, int threads) : graph_(g, v, label, k, threads) {}
 
-  void evaluate(i64 pairs, const i64* start, const i32* blocks, double* out, int threads) {
-    if (static_cast<int>(pair_.size()) < threads) pair_.resize(static_cast<std::size_t>(threads));
-    std::vector<i64> work(static_cast<std::size_t>(pairs), 0);
-    for (i64 q = 0; q < pairs; ++q) {
-      for (i64 b = start[2 * q]; b < start[2 * q + 2]; ++b) work[static_cast<std::size_t>(q)] += graph_.contacts(blocks[b]);
-    }
-    deal(work, kPerThread, threads, [&](i64 q, int slot, int team) {
-      auto& pair = pair_[static_cast<std::size_t>(slot)];
-      if (!pair) pair = std::make_unique<Pair>(graph_);
-      const PairGeometry r = pair->evaluate(blocks + start[2 * q], start[2 * q + 1] - start[2 * q], blocks + start[2 * q + 1],
-                                            start[2 * q + 2] - start[2 * q + 1], team);
-      const double values[5] = {r.residual, r.conductance, r.perimeter, r.mass, r.persist};
-      std::copy(values, values + 5, out + 5 * q);
+  // Pair q has the blocks start[2q] to start[2q + 1] on its left, those up to
+  // start[2q + 2] on its right.
+  void pairs(i64 count, const i64* start, const i32* blocks, double* out, int threads) {
+    each(count, 2, start, blocks, out, threads, [&](Pair& pair, i64 q, int team) {
+      const i64 *a = start + 2 * q;
+      return pair.evaluate(blocks + a[0], a[1] - a[0], blocks + a[1], a[2] - a[1], team);
+    });
+  }
+  void mouths(i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, int threads) {
+    each(count, 1, start, blocks, out, threads, [&](Pair& pair, i64 q, int team) {
+      return pair.mouth(blocks + start[q], start[q + 1] - start[q], conducts, team);
     });
   }
 
@@ -557,6 +596,22 @@ class Solver {
   static constexpr i64 kPerThread = i64{1} << 15;
 
  private:
+  template <class F>
+  void each(i64 count, i64 sides, const i64* start, const i32* blocks, double* out, int threads, F&& solve) {
+    if (static_cast<int>(pair_.size()) < threads) pair_.resize(static_cast<std::size_t>(threads));
+    std::vector<i64> work(static_cast<std::size_t>(count), 0);
+    for (i64 q = 0; q < count; ++q) {
+      for (i64 b = start[sides * q]; b < start[sides * (q + 1)]; ++b) work[static_cast<std::size_t>(q)] += graph_.contacts(blocks[b]);
+    }
+    deal(work, kPerThread, threads, [&](i64 q, int slot, int team) {
+      auto& pair = pair_[static_cast<std::size_t>(slot)];
+      if (!pair) pair = std::make_unique<Pair>(graph_);
+      const PairGeometry r = solve(*pair, q, team);
+      const double values[4] = {r.residual, r.conductance, r.perimeter, r.mass};
+      std::copy(values, values + 4, out + 4 * q);
+    });
+  }
+
   Arrangement graph_;
   std::vector<std::unique_ptr<Pair>> pair_;
 };

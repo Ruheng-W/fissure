@@ -34,6 +34,7 @@ struct Ranking {
   i64 k = 0;
   const double* ref_spread = nullptr;    // added to the squared distance of each reference
   const double* query_spread = nullptr;  // and of each query; null means zero
+  bool measured = true;                  // whether the distances are wanted, not only the references
 };
 
 namespace detail {

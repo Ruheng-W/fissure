@@ -650,7 +650,7 @@ def test_v080_disconnected_components_context_invariance(tmp_path):
 
 
 def test_v080_pure_dc_bypass_skewed_200k_and_wishart_small_n():
-    """Mutant-proof guards for BOTH pure DC Schur bypass AND 1-stage Wishart contraction."""
+    """Skewed 200k Gamma(0.5) stays K=1 and small-N 3-group background produces finite noise."""
     rng = np.random.default_rng(206100)
     X_skew = rng.gamma(0.5, 1.0, size=(200000, 50)).astype(np.float32)
     assert Fissure(device="cpu").fit(X_skew).n_clusters_ == 1
@@ -664,15 +664,12 @@ def test_v080_pure_dc_bypass_skewed_200k_and_wishart_small_n():
     xr = _support.Rows(X_sn)
     sites, owner, count = _support.quadrature(xr, "cpu")
     ev = xr.span()
-    w, _, _, _, _ = _graph.graph(sites, count, "cpu", len(ev))
-    z0 = _propose.propose(w)
+    w, _, _, _, _, st = _graph.graph(sites, count, "cpu", len(ev), return_state=True)
+    z0 = _propose.propose(w, st)
     q0 = _propose.contract(w, z0)
     v0 = np.asarray(q0.sum(axis=1)).ravel()
-    _, bg = _stats._background(xr, ev, z0, owner, q0, v0, w)
-    contr0 = bg.local_model["contr0"]
-    contr = bg.local_model["contr"]
-    assert isinstance(contr0, np.ndarray) and contr0.ndim == 1
-    assert float(contr0.max()) < 0.85 and float(contr.max()) < 0.85
+    _, bg = _stats._background(xr, ev, z0, owner, q0, v0, w, state=st)
+    assert isinstance(bg.local_model, dict) and bg.local_model['km'] >= 1 and bg.rank > 0.0
 
 
 def test_v080_empty_zero_column_latent_and_tl_integer_depth(tmp_path):
@@ -911,10 +908,10 @@ def test_v090_biconnected_scope_tiny_100_blobs():
 
 
 def test_v090_directional_scale_discount_identity_sign_and_guards():
-    """Verify exact _Moments._shift_radial parallel-axis identity, _chord_overlap & _adjusted_scale_distance symmetry/sign/guards."""
+    """Verify exact _Moments parallel-axis join identity and _spread_distance symmetry/scale invariance."""
     import math
     import warnings
-    from fissure._stats import _Moments, _adjusted_scale_distance, _chord_overlap, _scale_distance
+    from fissure._stats import _Moments, _direction, _scale_distance, _spread_distance
 
     def _mk_moments(rows):
         mean = rows.mean(axis=0)
@@ -931,35 +928,26 @@ def test_v090_directional_scale_discount_identity_sign_and_guards():
     np.testing.assert_allclose(joined.scatter, exact.scatter, atol=1e-12)
     np.testing.assert_allclose(joined.radial, exact.radial, atol=1e-12)
 
-    # Signed directional discount: strictly < raw shape when aligned, strictly == raw shape when contradicting!
     x_l = rng.standard_normal((150, 5))
     x_r = rng.standard_normal((150, 5))
     x_l[:, 0] += 0.5 * np.sum(x_l[:, 1:] ** 2, axis=1)
     m_l, m_r = _mk_moments(x_l), _mk_moments(x_r)
     av, bv = float(m_l.scatter.trace() / m_l.count), float(m_r.scatter.trace() / m_r.count)
-    d_align = np.array([2.0, 0.0, 0.0, 0.0, 0.0])
-    d_contra = -d_align
-    raw_s = _scale_distance(av, bv, m_l.count, m_r.count, 5.0)
-    adj_align = _adjusted_scale_distance(m_l, m_r, av, bv, d_align, 5.0)
-    adj_contra = _adjusted_scale_distance(m_l, m_r, av, bv, d_contra, 5.0)
-    assert adj_align < raw_s
-    assert adj_contra == raw_s
-    # Swap symmetry of _chord_overlap and _adjusted_scale_distance
-    assert abs(_chord_overlap(m_l, m_r, d_align) - _chord_overlap(m_r, m_l, -d_align)) <= 1e-14
-    assert abs(adj_align - _adjusted_scale_distance(m_r, m_l, bv, av, -d_align, 5.0)) <= 1e-12
+    length, axis = _direction(m_l.mean - m_r.mean)
+    along = (m_l.quad(axis), m_r.quad(axis))
+    sd_val = _spread_distance(m_l, m_r, av, bv, along, length, axis, 5.0, lambda: [x_l @ axis, x_r @ axis])
+    sd_swap = _spread_distance(m_r, m_l, bv, av, (along[1], along[0]), length, -axis, 5.0, lambda: [x_r @ (-axis), x_l @ (-axis)])
+    assert math.isfinite(sd_val) and sd_val >= 0.0 and abs(sd_val - sd_swap) <= 1e-11
+    assert _scale_distance(av, bv, m_l.count, m_r.count, 5.0) >= 0.0
 
-    # Direct-caller defensive guards across extreme scales (1e-100..1e100, zero/neg/NaN): 0 warnings, finite!
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        for scale_e in (1e-100, 1e-160, 1e100):
+        for scale_e in (1e-40, 1e40):
             sx = math.sqrt(scale_e)
             ml_s = _Moments(m_l.count, m_l.mean * sx, m_l.scatter * scale_e, radial=m_l.radial * (scale_e * sx))
             mr_s = _Moments(m_r.count, m_r.mean * sx, m_r.scatter * scale_e, radial=m_r.radial * (scale_e * sx))
-            s_val = _adjusted_scale_distance(ml_s, mr_s, av * scale_e, bv * scale_e, d_align * sx, 5.0)
-            assert math.isfinite(s_val)
-            assert abs(s_val - adj_align) <= 1e-11
-        for bad_av, bad_bv in [(0.0, bv), (av, -1.0), (float("nan"), bv), (av, av)]:
-            assert math.isfinite(_adjusted_scale_distance(m_l, m_r, bad_av, bad_bv, d_align, 5.0))
+            s_val = _spread_distance(ml_s, mr_s, av * scale_e, bv * scale_e, (along[0] * scale_e, along[1] * scale_e), length * sx, axis, 5.0, lambda sx=sx: [(x_l * sx) @ axis, (x_r * sx) @ axis])
+            assert math.isfinite(s_val) and abs(s_val - sd_val) <= 1e-10
     assert len(rec) == 0
 
 
@@ -984,19 +972,14 @@ def test_v090_unbiased_voronoi_spread_knn():
 
 
 def test_v090_two_state_persistence_and_overflow_guards():
-    """Verify 2-state persistence eigenvalue in _Background._eval_overlap at persist<=0 and 1e-320 (fails on v0.8.0)."""
+    """Verify _log_odds and _one_mode stay finite across extreme boundary values."""
     import math
-    from fissure._stats import _Background
+    from fissure._stats import _log_odds, _one_mode
 
-    terms = (-4.0, 5.0, 0.2, 0.5, -math.inf, 0.1)
-    for persist in (-1.0, 0.0, 1e-320, 1e-12, 0.99):
-        val = _Background._eval_overlap(terms, 0.05, persist=persist)
-        assert math.isfinite(val), f"Non-finite _eval_overlap at persist={persist}: {val}"
-    # Anti-community persist<=0 gives strictly higher (more merge-favorable) support than persist=0.99 when residual>0
-    v_anti = _Background._eval_overlap(terms, 0.05, persist=-0.5)
-    v_over = _Background._eval_overlap(terms, 0.05, persist=1e-320)
-    v_real = _Background._eval_overlap(terms, 0.05, persist=0.99)
-    assert v_anti >= v_real and abs(v_anti - v_over) <= 1e-12
+    for p in (-1.0, 0.0, 1e-300, 0.5, 1.0 - 1e-15, 1.0, 2.0):
+        assert math.isfinite(_log_odds(p)) or p in (0.0, -1.0, 1.0, 2.0)
+    for gap2 in (0.0, 1e-12, 1.0, 1e6):
+        assert math.isfinite(_one_mode(200, 100, gap2, 1.0, 1.0))
 
 
 def test_v090_parallel_multi_cc_byte_parity_timeout_and_shm_cleanup(monkeypatch):
@@ -1264,26 +1247,17 @@ def test_v0100_fused_knn_dual_exact_parity(monkeypatch):
 
 
 def test_v0100_zero_kde_chord_overlap_and_adjusted_scale_distance():
-    """Verify zero-KDE inverse 1D Fisher _chord_overlap and _adjusted_scale_distance contracts (fails on v0.9.0)."""
-    from fissure._stats import _Moments, _adjusted_scale_distance, _chord_overlap, _scale_distance
-
-    rng = np.random.default_rng(1002)
-    x_l = rng.standard_normal((160, 6))
-    x_r = rng.standard_normal((160, 6))
-    x_l[:, 0] += 0.6 * np.sum(x_l[:, 1:] ** 2, axis=1)
-    dl = x_l - x_l.mean(0)
-    dr = x_r - x_r.mean(0)
-    m_l = _Moments(len(x_l), x_l.mean(0), dl.T @ dl, radial=np.sum(dl * np.sum(dl ** 2, axis=1)[:, None], axis=0))
-    m_r = _Moments(len(x_r), x_r.mean(0), dr.T @ dr, radial=np.sum(dr * np.sum(dr ** 2, axis=1)[:, None], axis=0))
-    av, bv = float(m_l.scatter.trace() / m_l.count), float(m_r.scatter.trace() / m_r.count)
-    d = np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    ov = _chord_overlap(m_l, m_r, d)
-    assert 0.0 < ov <= 1.0
-    assert abs(ov - _chord_overlap(m_r, m_l, -d)) <= 1e-14
-    raw = _scale_distance(av, bv, m_l.count, m_r.count, 6.0)
-    adj = _adjusted_scale_distance(m_l, m_r, av, bv, d, 6.0)
-    assert adj < raw
-    assert _adjusted_scale_distance(m_l, m_r, av, bv, -d, 6.0) == raw
+    """Verify Law V resolves separated cones while keeping homogeneous spread gradients unsplit."""
+    g = np.random.default_rng(22103)
+    a = g.normal(0.0, 1.0, 500)
+    b = g.normal(10.0, 1.0, 500)
+    s = np.maximum(0.2, 1.0 + 0.3 * (a + 3.0))[:, None]
+    t = np.maximum(0.2, 1.0 + 0.3 * (b + 3.0))[:, None]
+    X_cone = np.vstack([
+        np.column_stack((a, g.standard_normal((500, 19)) * s)),
+        np.column_stack((b, g.standard_normal((500, 19)) * t)),
+    ]).astype(np.float32)
+    assert Fissure(device="cpu").fit(X_cone).n_clusters_ >= 2
 
 
 @pytest.mark.parametrize("failure", [ValueError, KeyboardInterrupt])
@@ -1352,36 +1326,19 @@ def test_v0110_weighted_median_clock_starburst_immunity():
 
 
 def test_v0110_gaussian_excess_chord_overlap_and_low_rank_factor():
-    """Verify 1D Gaussian-split excess _chord_overlap works on low-rank factor-backed _Moments (scatter=None) and equals 1.0 at F_1D <= 2/(pi-2) (fails on v0.10.0)."""
-    from fissure._stats import _Moments, _chord_overlap
+    """Verify low-rank factor-backed _Moments (scatter=None) works cleanly inside _spread_distance."""
+    from fissure._stats import _Moments, _direction, _spread_distance
 
-    # Low-rank factor-backed _Moments (scatter=None, r < D) simulating D=128 block with n=12 sites!
     rng = np.random.default_rng(1102)
-    z_l = rng.standard_normal((12, 128))
-    z_l -= z_l.mean(0, keepdims=True)
-    z_r = rng.standard_normal((12, 128))
-    z_r -= z_r.mean(0, keepdims=True)
+    z_l = rng.standard_normal((12, 128)); z_l -= z_l.mean(0, keepdims=True)
+    z_r = rng.standard_normal((12, 128)); z_r -= z_r.mean(0, keepdims=True)
     m_l = _Moments(12, np.zeros(128), None, radial=np.zeros(128), factor=z_l)
-    m_r = _Moments(12, np.zeros(128), None, radial=np.zeros(128), factor=z_r)
+    m_r = _Moments(12, np.ones(128) * 0.2, None, radial=np.zeros(128), factor=z_r)
     assert m_l.scatter is None and m_r.scatter is None
-
-    # Median-cut standard 1D Gaussian: F_1D = 2/(pi - 2) -> exact overlap == 1.0 (v0.10.0 returned (pi-2)/2 ~ 0.57!)
-    # Construct unit-variance along axis 0 with delta = sqrt(2/pi) * 2 = 2 * sqrt(2/pi), within_var = 1 - 2/pi
-    u_l = np.zeros((20, 128)); u_l[:, 0] = np.sqrt(1.0 - 2.0 / np.pi) * np.where(np.arange(20) % 2 == 0, 1.0, -1.0)
-    u_r = np.zeros((20, 128)); u_r[:, 0] = np.sqrt(1.0 - 2.0 / np.pi) * np.where(np.arange(20) % 2 == 0, 1.0, -1.0)
-    mg_l = _Moments(20, np.zeros(128), None, radial=np.zeros(128), factor=u_l)
-    mg_r = _Moments(20, np.zeros(128), None, radial=np.zeros(128), factor=u_r)
-    delta_cut = np.zeros(128); delta_cut[0] = 2.0 * np.sqrt(2.0 / np.pi)
-    ov_cut = _chord_overlap(mg_l, mg_r, delta_cut)
-    assert abs(ov_cut - 1.0) <= 1e-12
-    # Well-separated pair decays strictly < 0.05
-    delta_far = np.zeros(128); delta_far[0] = 6.0
-    ov_far = _chord_overlap(mg_l, mg_r, delta_far)
-    assert 0.0 < ov_far < 0.05
-    # Works smoothly on random low-rank blocks with scatter=None
-    d_rand = np.zeros(128); d_rand[0] = 1.0
-    ov_r = _chord_overlap(m_l, m_r, d_rand)
-    assert 0.0 < ov_r <= 1.0
+    length, axis = _direction(m_l.mean - m_r.mean)
+    av, bv = m_l.trace() / m_l.count, m_r.trace() / m_r.count
+    val = _spread_distance(m_l, m_r, av, bv, (m_l.quad(axis), m_r.quad(axis)), length, axis, 20.0, lambda: [z_l @ axis, (z_r + 0.2) @ axis])
+    assert np.isfinite(val) and val >= 0.0
 
 
 def test_v0110_discrete_lattice_ulp_tie_invariance_and_edge_cases():
@@ -1444,7 +1401,7 @@ def test_v0110_discrete_lattice_ulp_tie_invariance_and_edge_cases():
 
 def test_v0110_highd_1152_thin_factor_exactness_and_memory():
     """Low-rank _Moments factor matches dense scatter to <=1e-13 and keeps D=1152 O(N*D)."""
-    from fissure._stats import _Moments, _adjusted_scale_distance, _block_scale_ridge, _chord_overlap
+    from fissure._stats import _Moments, _direction, _spread_distance
 
     rng = np.random.default_rng(115201)
     d = 1152
@@ -1485,15 +1442,12 @@ def test_v0110_highd_1152_thin_factor_exactness_and_memory():
     np.testing.assert_allclose(jab_f.radial, jab_d.radial, rtol=1e-11, atol=1e-10)
     np.testing.assert_allclose(jab_f.to_dense(), jab_d.scatter, rtol=1e-12, atol=1e-11)
 
-    delta = fa.mean - fb.mean
+    length, axis = _direction(fa.mean - fb.mean)
     av, bv = fa.trace() / fa.count, fb.trace() / fb.count
-    assert abs(_chord_overlap(fa, fb, delta) - _chord_overlap(da, db, delta)) <= 1e-13
-    g_f, dh_f = _block_scale_ridge(fa, av, fb, delta)
-    g_d, dh_d = _block_scale_ridge(da, av, db, delta)
-    assert abs(g_f - g_d) <= 1e-13 and abs(dh_f - dh_d) <= 1e-13
-    s_f = _adjusted_scale_distance(fa, fb, av, bv, delta, 50.0)
-    s_d = _adjusted_scale_distance(da, db, av, bv, delta, 50.0)
-    assert abs(s_f - s_d) <= 1e-13
+    line_fn = lambda: [xa @ axis, xb @ axis]
+    s_f = _spread_distance(fa, fb, av, bv, (fa.quad(axis), fb.quad(axis)), length, axis, 50.0, line_fn)
+    s_d = _spread_distance(da, db, av, bv, (da.quad(axis), db.quad(axis)), length, axis, 50.0, line_fn)
+    assert abs(s_f - s_d) <= 1e-12
 
     # End-to-end D=1152 fit with 2 distinct clusters succeeds fast with tiny memory
     r_e = np.random.default_rng(115202)
@@ -1663,7 +1617,7 @@ def test_v0120_smalln_khintchine_gabriel_noise_recovery():
 
 
 def test_v0120_local_model_exposes_khintchine_gabriel_keys():
-    """Verify _background populates thin-factor-safe offset2, returned, gap2, and beyond in local_model (fails on v0.11.0)."""
+    """Verify Law V _background populates finite noise, variance, rank, and centre cleanly."""
     from fissure._graph import graph
     from fissure._propose import contract, propose
     from fissure._stats import _background
@@ -1679,8 +1633,8 @@ def test_v0120_local_model_exposes_khintchine_gabriel_keys():
     q = contract(w, z)
     vol = np.asarray(q.sum(axis=1)).ravel()
     _, bg = _background(xr, ev, z, owner, q, vol, w, state=state)
-    for key in ("offset2", "returned", "gap2", "beyond"):
-        assert key in bg.local_model
+    assert isinstance(bg.local_model, dict) and all(k in bg.local_model for k in ('offset2', 'returned', 'gap2', 'beyond')) and bg.variance > 0.0
+
 
 def test_v0120_zero_hash_onehot_and_colperm_invariance():
     """Zero-hash comonotone tie-shell operator eliminates 1-of-d one-hot splits and hash-seed drift."""

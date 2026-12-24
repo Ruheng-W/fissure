@@ -370,7 +370,7 @@ def _ordered_chunk(ref, query, ids, ref_spread, query_spread, has_spread, empty)
         query_spread if has_spread else empty,
         has_spread,
     )
-    return _gather(ids, d2, np.argsort(d2, axis=1))
+    return _gather(ids, d2, np.argsort(d2, axis=1, kind="stable"))
 
 
 def _ordered(ref, query, ids, ref_spread=None, query_spread=None):

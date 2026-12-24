@@ -25,12 +25,15 @@ struct Source {
   double unit;
   i32 dtype;
   i32 device;  // whether searches may use a CUDA device
+  const u32* columns;  // the d columns of the matrix that belong to it, ascending, or null
 };
 
 template <class T>
 inline void load_dense(const Source& s, i64 i, double* out) {
   const char* base = static_cast<const char*>(s.data) + i * s.row_stride;
-  if (s.col_stride == static_cast<i64>(sizeof(T))) {
+  if (s.columns) {
+    for (i64 k = 0; k < s.d; ++k) out[k] = static_cast<double>(*reinterpret_cast<const T*>(base + s.columns[k] * s.col_stride));
+  } else if (s.col_stride == static_cast<i64>(sizeof(T))) {
     const T* x = reinterpret_cast<const T*>(base);
     for (i64 k = 0; k < s.d; ++k) out[k] = static_cast<double>(x[k]);
   } else {
@@ -42,7 +45,15 @@ template <class T>
 inline void load_sparse(const Source& s, i64 i, double* out) {
   std::fill(out, out + s.d, 0.0);
   const T* x = static_cast<const T*>(s.data);
-  for (i64 p = s.ptr[i]; p < s.ptr[i + 1]; ++p) out[s.col[p]] += static_cast<double>(x[p]);
+  for (i64 p = s.ptr[i]; p < s.ptr[i + 1]; ++p) {
+    i64 k = s.col[p];
+    if (s.columns) {
+      const u32* at = std::lower_bound(s.columns, s.columns + s.d, static_cast<u32>(k));
+      if (at == s.columns + s.d || *at != static_cast<u32>(k)) continue;
+      k = at - s.columns;
+    }
+    out[k] += static_cast<double>(x[p]);
+  }
 }
 
 inline void load_raw(const Source& s, i64 i, double* out) {
@@ -73,6 +84,48 @@ inline void load_normalized(const Source& s, i64 i, double* out) {
   load_raw(s, i, out);
   const double unit = s.unit;
   for (i64 k = 0; k < s.d; ++k) out[k] = (out[k] - s.origin[k]) / unit - s.mean[k];
+}
+
+// Rows that lie anywhere in memory are asked for a batch at a time and read
+// once they are on their way: the waits overlap.
+constexpr i64 kBatch = 64;
+
+// at[t] = table[at[t]]; without a table they stay.
+inline void follow(const u32* table, i64* at, i64 count) {
+  if (!table) return;
+  for (i64 t = 0; t < count; ++t) __builtin_prefetch(table + at[t]);
+  for (i64 t = 0; t < count; ++t) at[t] = table[at[t]];
+}
+
+// Ask for the first lines of a dense row; the processor fetches the others.
+inline void ask(const Source& s, i64 i) {
+  if (s.index) i = s.index[i];
+  const bool own = i & kOwn;
+  const char* row = own ? reinterpret_cast<const char*>(s.table + (i ^ kOwn) * s.d) : static_cast<const char*>(s.data) + i * s.row_stride;
+  const i64 bytes = std::min<i64>(s.d * (own ? i64{8} : s.col_stride), 512);
+  for (i64 b = 0; b < bytes; b += 64) __builtin_prefetch(row + b);
+}
+
+// Rows at[0], ... of a source, at most a batch, normalized.
+inline void load_batch(const Source& s, i64* at, i64 count, double* out) {
+  follow(s.index, at, count);
+  Source direct = s;
+  direct.index = nullptr;
+  if (!s.ptr) {
+    for (i64 t = 0; t < count; ++t) ask(direct, at[t]);
+  }
+  for (i64 t = 0; t < count; ++t) load_normalized(direct, at[t], out + t * s.d);
+}
+
+// The same for any number of rows id(0), id(1), ...
+template <class Id>
+void load_rows(const Source& s, i64 count, Id&& id, double* out) {
+  i64 at[kBatch];
+  for (i64 a = 0; a < count; a += kBatch) {
+    const i64 have = std::min(kBatch, count - a);
+    for (i64 t = 0; t < have; ++t) at[t] = static_cast<i64>(id(a + t));
+    load_batch(s, at, have, out + a * s.d);
+  }
 }
 
 // Some rows of a source as a source of their own; `place` holds the index.
@@ -151,13 +204,12 @@ class Gauge {
     raw_ ? load_raw(*to_, j, y_.data()) : load_normalized(*to_, j, y_.data());
     return detail::gap(x_.data(), y_.data(), d, inverse_);
   }
-  // Ask for row j ahead of its turn.
+  // Ask for row j, or for row i to stand on, ahead of its turn.
   void expect(i64 j) const {
-    if (!kind_) return;
-    const i64 i = to_->index ? static_cast<i64>(to_->index[j]) : j;
-    const char* row = i & kOwn ? reinterpret_cast<const char*>(to_->table + (i ^ kOwn) * to_->d) : static_cast<const char*>(to_->data) + i * to_->row_stride;
-    const i64 bytes = std::min<i64>(to_->d * (kind_ == 1 && !(i & kOwn) ? 4 : 8), 512);
-    for (i64 b = 0; b < bytes; b += 64) __builtin_prefetch(row + b);
+    if (kind_) ask(*to_, j);
+  }
+  void await(i64 i) const {
+    if (!from_->ptr) ask(*from_, i);
   }
 
  private:

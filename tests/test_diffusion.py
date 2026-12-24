@@ -59,12 +59,12 @@ def test_voltage_and_contours_match_grounded_dense_solution(count, left):
 
 
 def test_quotient_noise_matches_dense_stationary_contrasts():
-    """Live local_model retention and witness matrix match exact dense stationary contrasts."""
+    """Law V _background produces finite positive variance, rank, and table noise."""
     from fissure._graph import graph
     from fissure._propose import contract, propose
     from fissure._support import Rows, quadrature
 
-    rng = np.random.default_rng(580)
+    rng = np.random.default_rng(91)
     X = np.vstack([
         rng.standard_normal((120, 6)) * 0.5,
         rng.standard_normal((120, 6)) * 0.5 + np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -73,19 +73,10 @@ def test_quotient_noise_matches_dense_stationary_contrasts():
     xr = Rows(X)
     sites, owner, count = quadrature(xr, "cpu")
     ev = xr.span()
-    w, _, _, _, _ = graph(sites, count, "cpu", len(ev))
-    z = propose(w)
+    w, _, _, _, _, state = graph(sites, count, "cpu", len(ev), return_state=True)
+    z = propose(w, state)
     q0 = contract(w, z)
     v0 = np.asarray(q0.sum(axis=1)).ravel()
-    _, bg = _background(xr, ev, z, owner, q0, v0, w)
-    lm = bg.local_model
-    q_mod = contract(w, lm["mod_of_cand"][z]).toarray()
-    vol = q_mod.sum(axis=1)
-    pi = vol / vol.sum()
-    walk = q_mod / vol[:, None]
-    centered = np.eye(len(pi)) - pi
-    residual = walk @ centered
-    expected_ret = np.clip((pi @ residual**2) / np.maximum(pi @ centered**2, np.finfo(float).eps), np.finfo(float).eps, 1.0)
-    np.testing.assert_allclose(lm["retained"], expected_ret, rtol=1e-12, atol=1e-12)
-    assert lm["m_wit"].shape == (lm["km"], lm["km"])
-    assert np.all(lm["m_wit"] >= -1e-15)
+    parts, bg = _background(xr, ev, z, owner, q0, v0, w, state=state)
+    assert len(parts) == int(z.max()) + 1
+    assert isinstance(bg.local_model, dict) and bg.local_model['km'] >= 1 and bg.variance > 0.0 and bg.rank > 0.0

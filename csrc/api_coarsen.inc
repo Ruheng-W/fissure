@@ -13,7 +13,14 @@ extern "C" i64 fissure_pair_grain() { return Solver::kPerThread; }
 // Geometry of `pairs` pairs. blocks[start[2q]:start[2q+1]] lists the proposals
 // on the left of pair q, blocks[start[2q+1]:start[2q+2]] those on its right.
 extern "C" int fissure_pairs(void* handle, i64 pairs, const i64* start, const i32* blocks, double* out, int threads) {
-  return guard([&] { static_cast<Solver*>(handle)->evaluate(pairs, start, blocks, out, threads); });
+  return guard([&] { static_cast<Solver*>(handle)->pairs(pairs, start, blocks, out, threads); });
+}
+
+// The same for single blocks against all other conducting proposals as one
+// conductor without end. blocks[start[q]:start[q+1]] lists the proposals of
+// block q, conducts[b] tells whether proposal b takes part.
+extern "C" int fissure_mouths(void* handle, i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, int threads) {
+  return guard([&] { static_cast<Solver*>(handle)->mouths(count, start, blocks, conducts, out, threads); });
 }
 
 // Resolved change of scale between two ends of a two-step walk: the ends of a
@@ -138,5 +145,14 @@ extern "C" int fissure_partition(i64 n, const u16* owner, const i32* component, 
     for (i64 c = 0; c < k; ++c) start[c + 1] += start[c];
     std::vector<i64> at(start, start + k);
     for (i64 i = 0; i < n; ++i) item[at[static_cast<std::size_t>(component[owner[i]])]++] = static_cast<u32>(i);
+  });
+}
+// Lowest value among the listed rows of every site; value[t] belongs to rows[t].
+extern "C" int fissure_least(i64 n, const u32* rows, const u16* owner, const i32* value, i32* least) {
+  return guard([&] {
+    for (i64 t = 0; t < n; ++t) {
+      i32& own = least[owner[rows[t]]];
+      own = std::min(own, value[t]);
+    }
   });
 }

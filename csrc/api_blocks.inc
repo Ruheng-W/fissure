@@ -24,8 +24,8 @@ extern "C" int fissure_whitened(const Measure* m, const u32* order, const u16* o
     whitened_moments(*m, Blocks(order, m->n, owner, label, k), k, mean, *static_cast<const Metric*>(metric), second, fourth, threads);
   });
 }
-extern "C" int fissure_pooled(const Measure* m, const Block* block, i64 k, double* out, int threads) {
-  return guard([&] { pooled_scatter(Loader(*m, threads), block, k, m->dimension(), out, threads); });
+extern "C" int fissure_pooled(const Measure* m, const Block* block, i64 k, const double* mean, double* out, int threads) {
+  return guard([&] { sum_scatter(Loader(*m, threads), block, k, m->dimension(), mean, out, threads); });
 }
 extern "C" int fissure_concentration(const Measure* m, const Block* block, i64 k, const void* metric, const double* second,
                                      const double* fourth, double* log_ratio, double* variance, int threads) {
@@ -37,18 +37,14 @@ extern "C" int fissure_scatter(const Measure* m, const Block* block, double* out
   return guard([&] { block_scatter(Loader(*m, threads), *block, m->dimension(), out, threads); });
 }
 extern "C" int fissure_forms(const Measure* m, const Block* block, const double* v, i64 q, double* out, int threads) {
-  return guard([&] { forms(Loader(*m, threads), *block, v, q, m->dimension(), out, threads); });
+  return guard([&] { forms(Loader(*m, threads, false), *block, v, q, m->dimension(), out, threads); });
 }
-// Squared norm of the scatter matrix of a block (unless null), and its form along v.
-extern "C" int fissure_own(const Measure* m, const Block* block, const double* v, double* square, double* form, int threads) {
-  return guard([&] {
-    const Loader load(*m, threads);
-    const i64 d = m->dimension();
-    if (square) *square = inner(load, *block, *block, d, threads);
-    std::vector<double> y(static_cast<std::size_t>(d));
-    act(load, *block, v, 1, d, y.data(), threads);
-    *form = dot(v, y.data(), d);
-  });
+// Squared norm of the scatter matrix of a block.
+extern "C" int fissure_square(const Measure* m, const Block* block, double* square, int threads) {
+  return guard([&] { *square = inner(Loader(*m, threads, false), *block, *block, m->dimension(), threads); });
+}
+extern "C" int fissure_line(const Measure* m, const Block* a, const Block* b, const double* v, double within, double* out, int threads) {
+  return guard([&] { line(Loader(*m, threads, false), *a, *b, v, m->dimension(), within, out, threads); });
 }
 // Two blocks a, b with scatter matrices A, B: chart = X (A + B) X' for the
 // directions X (r x d), toward = v A and v B for one more direction v, and
@@ -57,7 +53,7 @@ extern "C" int fissure_own(const Measure* m, const Block* block, const double* v
 extern "C" int fissure_meet(const Measure* m, const Block* a, const Block* b, const double* directions, const void* upright, i64 r,
                             const double* v, double trace, double* chart, double* toward, double* shared, double* deviation, int threads) {
   return guard([&] {
-    const Loader load(*m, threads);
+    const Loader load(*m, threads, !a->dense != !b->dense);  // one matrix: rows of the other on its axes
     const i64 d = m->dimension();
     const RightFactor& right = *static_cast<const RightFactor*>(upright);
     std::fill(chart, chart + r * r, 0.0);

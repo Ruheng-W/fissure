@@ -43,9 +43,7 @@ def _load():
     except OSError:
         pass
     wanted = os.environ.get("FISSURE_LIBRARY")
-    ext = _ext()
-    candidates = [Path(wanted)] if wanted else [_HERE / f"{n}{ext}" for n in names]
-    for path in candidates:
+    for path in ([Path(wanted)] if wanted else [_HERE / f"{n}{_ext()}" for n in names]):
         if path.exists():
             return ctypes.CDLL(str(path))
     raise ImportError(f"No compiled fissure kernels next to {_HERE}.")
@@ -53,11 +51,12 @@ def _load():
 
 _lib = _load()
 
+
 class _Source(ctypes.Structure):
     _fields_ = [
         ("data", c_void_p), ("n", c_int64), ("d", c_int64), ("row_stride", c_int64), ("col_stride", c_int64),
         ("ptr", c_void_p), ("col", c_void_p), ("index", c_void_p), ("table", c_void_p), ("origin", c_void_p), ("mean", c_void_p), ("unit", c_double),
-        ("dtype", c_int32), ("device", c_int32),
+        ("dtype", c_int32), ("device", c_int32), ("columns", c_void_p),
     ]
 
 
@@ -169,13 +168,26 @@ class Source:
         self.origin, self.unit, self.mean = origin, unit, mean
         self._c.origin, self._c.unit, self._c.mean = origin.ctypes.data, unit, mean.ctypes.data
 
-    def select(self, rows):
-        """The same matrix, location and unit, for some of the rows."""
+    def _view(self):
         # Not copy.copy: that goes through __reduce__, which gathers the rows.
         other = object.__new__(Source)
         other.__dict__.update(self.__dict__)
         other._c = type(self._c).from_buffer_copy(self._c)
+        return other
+
+    def select(self, rows):
+        """The same matrix, location and unit, for some of the rows."""
+        other = self._view()
         other._take(np.ascontiguousarray(rows if self.index is None else self.index[rows], dtype=np.uint32))
+        return other
+
+    def restrict(self, columns):
+        """The same rows, location and unit, in some of the columns of the matrix."""
+        other = self._view()
+        other._columns = np.ascontiguousarray(columns, dtype=np.uint32)
+        other.d = other._c.d = len(columns)
+        other._c.columns = other._columns.ctypes.data
+        other.relocate(self.origin[columns], self.unit, self.mean[columns])
         return other
 
     def __len__(self):
@@ -395,14 +407,23 @@ class Arrangement:
             _lib.fissure_arrange_free(c_void_p(handle))
 
     def pairs(self, pairs):
-        """Residual, conductance, perimeter, mass and persistence of pairs of label sets."""
-        sets = [labels for pair in pairs for labels in pair]
+        """Residual, conductance, perimeter and mass of pairs of label sets."""
+        out = np.empty((len(pairs), 4))
+        call("fissure_pairs", c_void_p(self._handle), len(pairs), *self._lists([labels for pair in pairs for labels in pair]), out)
+        return out
+
+    def mouths(self, sets, conducts):
+        """The same of single label sets against all other conducting labels as one conductor without end."""
+        out = np.empty((len(sets), 4))
+        call("fissure_mouths", c_void_p(self._handle), len(sets), *self._lists(sets), conducts, out)
+        return out
+
+    @staticmethod
+    def _lists(sets):
+        """Starts and members of some label sets, end to end."""
         start = np.zeros(len(sets) + 1, np.int64)
         np.cumsum([len(s) for s in sets], out=start[1:])
-        blocks = np.array([b for s in sets for b in s], np.int32)
-        out = np.empty((len(pairs), 5))
-        call("fissure_pairs", c_void_p(self._handle), len(pairs), start, blocks, out)
-        return out
+        return start, np.array([b for s in sets for b in s], np.int32)
 
 
 def multilevel(ptr, col, w):

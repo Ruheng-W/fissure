@@ -29,7 +29,7 @@ class Directions {
  public:
   Directions(const Source& p, i64 q, int threads) : d_(p.d) {
     const i64 sample = std::min<i64>(p.n, std::max<i64>(1024, 8 * q));
-    Buffer<double> x(sample * d_), b(q * d_), c(sample * q), e(q * d_), upright(q * d_), turned(q * sample), coordinate;
+    Buffer<double> x(sample * d_), b(q * d_), c(sample * q), e, upright(q * d_), turned(q * sample);
     parallel_for(sample, 16, threads, [&](i64 lo, i64 hi, int) {
       for (i64 i = lo; i < hi; ++i) load_normalized(p, i * p.n / sample, x.data() + i * d_);
     });
@@ -41,7 +41,7 @@ class Directions {
     };
     q_ = q;
     for (int round = 0;; ++round) {
-      q_ = detail::row_basis(b.data(), q_, d_, e.data(), coordinate, threads);
+      q_ = detail::row_space(b.data(), q_, d_, kEps * std::sqrt(squared_norm(b.data(), q_ * d_)), e, threads);
       if (!q_) return;
       transpose(e.data(), q_, d_, upright.data());
       if (round == 3) break;

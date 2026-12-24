@@ -17,39 +17,79 @@ struct Measure {
   i64 dimension() const { return axes ? r : source->d; }
 };
 
+// Rows of a measure as they are needed: on its axes, or in the columns of the
+// matrix. Inner products are the same in both, and there no row is turned.
 class Loader {
  public:
-  Loader(const Measure& m, int threads) : m_(m) {
-    if (m.axes) factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
+  Loader(const Measure& m, int threads, bool turned = true) : m_(m) {
+    if (m.axes && turned) factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
   }
-  // Rows given by their canonical positions (null: from `first` on).
+  // Rows on the axes, given by their canonical positions (null: from `first` on).
   void operator()(const u32* position, i64 first, i64 count, double* out) const {
-    const i64 d = m_.source->d;
-    auto row = [&](i64 t) {
-      const i64 p = position ? static_cast<i64>(position[t]) : first + t;
-      return m_.order ? static_cast<i64>(m_.order[p]) : p;
-    };
-    if (!factor_) {
-      for (i64 t = 0; t < count; ++t) load_normalized(*m_.source, row(t), out + t * d);
-      return;
-    }
-    std::vector<double> x(static_cast<std::size_t>(std::min<i64>(count, 64) * d));
-    for (i64 a = 0; a < count; a += 64) {
-      const i64 have = std::min<i64>(64, count - a);
-      for (i64 t = 0; t < have; ++t) load_normalized(*m_.source, row(a + t), x.data() + t * d);
+    if (!m_.axes) return raw(position, first, count, out);
+    std::vector<double> x(static_cast<std::size_t>(std::min(count, kBatch) * columns()));
+    for (i64 a = 0; a < count; a += kBatch) {
+      const i64 have = std::min(kBatch, count - a);
+      raw(position ? position + a : nullptr, first + a, have, x.data());
       factor_->multiply(x.data(), have, out + a * m_.r);
     }
   }
   // The same about a centre.
   void centred(const u32* position, i64 count, const double* center, double* out) const {
-    const i64 d = m_.dimension();
     (*this)(position, 0, count, out);
+    shift(count, m_.dimension(), center, out);
+  }
+  i64 columns() const { return m_.source->d; }
+  // Rows in the columns of the matrix, about a centre given there.
+  void plain(const u32* position, i64 count, const double* center, double* out) const {
+    raw(position, 0, count, out);
+    shift(count, columns(), center, out);
+  }
+  // Vectors v (q x r) on the axes in the columns of the matrix (q x d).
+  const double* lift(const double* v, i64 q, Buffer<double>& room, int threads) const {
+    if (!m_.axes) return v;
+    const i64 d = columns(), r = m_.r;
+    room.reset(q * d);
+    parallel_for(d, 64, threads_for(q * d * r, i64{1} << 17, threads), [&](i64 lo, i64 hi, int) {
+      for (i64 h = lo; h < hi; ++h) {
+        for (i64 e = 0; e < q; ++e) room[e * d + h] = dot(m_.axes + h * r, v + e * r, r);
+      }
+    });
+    return room.data();
+  }
+  // And back.
+  void lower(const double* y, i64 q, double* out, int threads) const {
+    const i64 d = columns(), r = m_.r;
+    if (!m_.axes) {
+      std::copy_n(y, q * d, out);
+      return;
+    }
+    parallel_for(r, 256, threads_for(q * d * r, i64{1} << 17, threads), [&](i64 lo, i64 hi, int) {
+      for (i64 e = 0; e < q; ++e) {
+        std::fill(out + e * r + lo, out + e * r + hi, 0.0);
+        for (i64 h = 0; h < d; ++h) {
+          const double* axis = m_.axes + h * r;
+          for (i64 c = lo; c < hi; ++c) out[e * r + c] += y[e * d + h] * axis[c];
+        }
+      }
+    });
+  }
+
+ private:
+  void raw(const u32* position, i64 first, i64 count, double* out) const {
+    i64 at[kBatch];
+    for (i64 a = 0; a < count; a += kBatch) {
+      const i64 have = std::min(kBatch, count - a);
+      for (i64 t = 0; t < have; ++t) at[t] = position ? static_cast<i64>(position[a + t]) : first + a + t;
+      follow(m_.order, at, have);
+      load_batch(*m_.source, at, have, out + a * columns());
+    }
+  }
+  static void shift(i64 count, i64 d, const double* center, double* out) {
     for (i64 t = 0; t < count; ++t) {
       for (i64 h = 0; h < d; ++h) out[t * d + h] -= center[h];
     }
   }
-
- private:
   Measure m_;
   std::unique_ptr<RightFactor> factor_;
 };
@@ -72,8 +112,8 @@ struct Blocks {
 // scatter matrix itself for the blocks that ask for one.
 inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double* mean, double* radial, double* trace,
                           double* const* scatter, int threads) {
-  const i64 d = m.dimension();
   const Loader load(m, threads);
+  const i64 r = m.dimension(), d = load.columns();
   constexpr i64 kPiece = 1024;
   std::vector<i64> order(static_cast<std::size_t>(k));
   std::iota(order.begin(), order.end(), 0);
@@ -84,24 +124,23 @@ inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double*
     const i64 count = blocks.start[b + 1] - blocks.start[b];
     const i64 pieces = (count + kPiece - 1) / kPiece;
     const std::size_t width = static_cast<std::size_t>(d);
-    std::vector<double> sums(static_cast<std::size_t>(pieces) * width, 0.0);
+    std::vector<double> sums(static_cast<std::size_t>(pieces) * width, 0.0), centre(width, 0.0), out(width, 0.0);
     parallel_for(count, kPiece, threads, [&](i64 lo, i64 hi, int) {
       std::vector<double> x(static_cast<std::size_t>(std::min<i64>(hi - lo, 64)) * width);
       double* s = sums.data() + (lo / kPiece) * d;
       for (i64 a = lo; a < hi; a += 64) {
         const i64 have = std::min<i64>(64, hi - a);
-        load(item + a, 0, have, x.data());
+        load.plain(item + a, have, centre.data(), x.data());
         for (i64 t = 0; t < have; ++t) {
           for (i64 h = 0; h < d; ++h) s[h] += x[static_cast<std::size_t>(t * d + h)];
         }
       }
     });
-    double* center = mean + b * d;
-    std::fill(center, center + d, 0.0);
     for (i64 p = 0; p < pieces; ++p) {
-      for (i64 h = 0; h < d; ++h) center[h] += sums[static_cast<std::size_t>(p * d + h)];
+      for (std::size_t h = 0; h < width; ++h) centre[h] += sums[static_cast<std::size_t>(p) * width + h];
     }
-    for (i64 h = 0; h < d; ++h) center[h] /= static_cast<double>(count);
+    for (double& c : centre) c /= static_cast<double>(count);
+    load.lower(centre.data(), 1, mean + b * r, threads);
     // sum (|x|^2 - mean |x|^2) x over centred rows, from three partial sums.
     std::vector<double> third(static_cast<std::size_t>(pieces) * width, 0.0), level(static_cast<std::size_t>(pieces), 0.0);
     std::fill(sums.begin(), sums.end(), 0.0);
@@ -111,7 +150,7 @@ inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double*
       double *s = sums.data() + p * d, *c = third.data() + p * d;
       for (i64 a = lo; a < hi; a += 64) {
         const i64 have = std::min<i64>(64, hi - a);
-        load.centred(item + a, have, center, x.data());
+        load.plain(item + a, have, centre.data(), x.data());
         for (i64 t = 0; t < have; ++t) {
           const double* row = x.data() + t * d;
           const double r2 = squared_norm(row, d);
@@ -127,14 +166,13 @@ inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double*
     for (double v : level) total += v;
     trace[b] = total;
     const double typical = total / static_cast<double>(count);
-    double* out = radial + b * d;
-    std::fill(out, out + d, 0.0);
-    for (i64 p = 0; p < pieces; ++p) {
-      for (i64 h = 0; h < d; ++h) out[h] += third[static_cast<std::size_t>(p * d + h)] - typical * sums[static_cast<std::size_t>(p * d + h)];
+    for (std::size_t p = 0; p < static_cast<std::size_t>(pieces); ++p) {
+      for (std::size_t h = 0; h < width; ++h) out[h] += third[p * width + h] - typical * sums[p * width + h];
     }
+    load.lower(out.data(), 1, radial + b * r, threads);
     if (scatter[b]) {
-      std::fill(scatter[b], scatter[b] + d * d, 0.0);
-      add_scatter(count, d, [&](i64 lo, i64 hi, double* x) { load.centred(item + lo, hi - lo, center, x); }, scatter[b], threads);
+      std::fill(scatter[b], scatter[b] + r * r, 0.0);
+      add_scatter(count, r, [&](i64 lo, i64 hi, double* x) { load.centred(item + lo, hi - lo, mean + b * r, x); }, scatter[b], threads);
     }
   });
 }
@@ -241,34 +279,51 @@ struct Block {
   const double* dense;  // scatter matrix, or null
 };
 
-// Scatter matrix of a block from its rows.
+// Scatter matrix of a block.
 inline void block_scatter(const Loader& load, const Block& b, i64 d, double* out, int threads) {
+  if (b.dense) {
+    std::copy_n(b.dense, d * d, out);
+    return;
+  }
   std::fill(out, out + d * d, 0.0);
   add_scatter(b.count, d, [&](i64 lo, i64 hi, double* x) { load.centred(b.rows + lo, hi - lo, b.mean, x); }, out, threads);
 }
 
-// Sum of the scatter matrices of all blocks.
-inline void pooled_scatter(const Loader& load, const Block* block, i64 k, i64 d, double* out, int threads) {
-  std::vector<i64> start{0};
-  for (i64 b = 0; b < k; ++b) start.push_back(start.back() + block[b].count);
+// Sum of the scatter matrices of several blocks: each about its own mean, or
+// all of them about a common one.
+inline void sum_scatter(const Loader& load, const Block* block, i64 k, i64 d, const double* mean, double* out, int threads) {
   std::fill(out, out + d * d, 0.0);
+  std::vector<double> step(static_cast<std::size_t>(d));
+  std::vector<const Block*> open;  // without a matrix: from their rows
+  std::vector<i64> start{0};
+  for (i64 b = 0; b < k; ++b) {
+    if (!block[b].dense) {
+      open.push_back(block + b);
+      start.push_back(start.back() + block[b].count);
+      continue;
+    }
+    if (mean) {
+      for (i64 h = 0; h < d; ++h) step[static_cast<std::size_t>(h)] = block[b].mean[h] - mean[h];
+    }
+    parallel_for(d, std::max<i64>(1, (i64{1} << 16) / d), threads, [&](i64 lo, i64 hi, int) {
+      for (i64 i = lo; i < hi; ++i) {
+        const double f = static_cast<double>(block[b].count) * step[static_cast<std::size_t>(i)];
+        for (i64 j = 0; j < d; ++j) out[i * d + j] += block[b].dense[i * d + j] + f * step[static_cast<std::size_t>(j)];
+      }
+    });
+  }
   add_scatter(start.back(), d, [&](i64 a, i64 b, double* x) {
     std::size_t q = static_cast<std::size_t>(std::upper_bound(start.begin(), start.end(), a) - start.begin()) - 1;
     for (i64 t = a; t < b; ++q) {
       const i64 end = std::min(b, start[q + 1]);
-      load.centred(block[q].rows + (t - start[q]), end - t, block[q].mean, x + (t - a) * d);
+      load.centred(open[q]->rows + (t - start[q]), end - t, mean ? mean : open[q]->mean, x + (t - a) * d);
       t = end;
     }
   }, out, threads);
 }
 
 // Log ratio of the observed concentration of q over a block to that of a
-// Gaussian with the same scatter and, on request, the variance of the ratio.
-//
-// Conditional on scatter, a centred Gaussian block has Haar-distributed row
-// directions in the f = m - 1 dimensions without its mean. Only the traceless
-// part E of its spectrum there can fluctuate under these rotations, through
-// tr E^2 and tr E^4; in one and two dimensions the fourth-power sum is constant.
+// Gaussian with the same scatter.
 inline void concentration(const Loader& load, const Block* block, i64 k, i64 d, const Metric& metric, const double* second,
                           const double* fourth, double* log_ratio, double* variance, int threads) {
   // A large block needs two matrices: as many at once as fit into a tile.
@@ -290,7 +345,8 @@ inline void concentration(const Loader& load, const Block* block, i64 k, i64 d, 
         metric.apply(x.data(), side, threads);
         cross(x.data(), side, x.data(), side, d, g.data(), threads);
       } else {
-        block_scatter(load, own, d, x.data(), threads);
+        if (own.dense) std::copy(own.dense, own.dense + d * d, x.data());
+        else block_scatter(load, own, d, x.data(), threads);
         metric.apply(x.data(), d, threads);
         transpose(x.data(), d, d, g.data(), threads);
         metric.apply(g.data(), d, threads);
@@ -325,10 +381,14 @@ inline void act(const Loader& load, const Block& b, const double* v, i64 q, i64 
   if (b.dense) return product(v, q, d, b.dense, d, out, threads);
   constexpr i64 kPiece = 64;
   const i64 pieces = (b.count + kPiece - 1) / kPiece;
-  Buffer<double> part(pieces * q * d);
+  Buffer<double> lifted, middle;
+  v = load.lift(v, q, lifted, threads);
+  const double* mean = load.lift(b.mean, 1, middle, threads);
+  d = load.columns();
+  Buffer<double> part(pieces * q * d), sum(q * d);
   parallel_for(b.count, kPiece, threads_for(b.count * d * (q + 1), i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
     std::vector<double> z(static_cast<std::size_t>((hi - lo) * d));
-    load.centred(b.rows + lo, hi - lo, b.mean, z.data());
+    load.plain(b.rows + lo, hi - lo, mean, z.data());
     double* own = part.data() + lo / kPiece * q * d;
     for (i64 t = 0; t < hi - lo; ++t) {
       const double* row = z.data() + t * d;
@@ -339,10 +399,10 @@ inline void act(const Loader& load, const Block& b, const double* v, i64 q, i64 
       }
     }
   });
-  std::fill(out, out + q * d, 0.0);
   for (i64 p = 0; p < pieces; ++p) {
-    for (i64 e = 0; e < q * d; ++e) out[e] += part[p * q * d + e];
+    for (i64 e = 0; e < q * d; ++e) sum[e] += part[p * q * d + e];
   }
+  load.lower(sum.data(), q, out, threads);
 }
 
 // Inner product of the scatter matrices of two blocks. Between rows it is the
@@ -364,10 +424,13 @@ inline double inner(const Loader& load, const Block& a, const Block& b, i64 d, i
   if (a.count < b.count) return inner(load, b, a, d, threads);
   // Of a table with itself only the part up to the diagonal is formed.
   const bool same = a.rows == b.rows;
-  const RowFactor right(b.count, d, [&](i64 lo, i64 hi, double* x) { load.centred(b.rows + lo, hi - lo, b.mean, x); }, threads);
+  Buffer<double> first, second;
+  const double *here = load.lift(a.mean, 1, first, threads), *there = load.lift(b.mean, 1, second, threads);
+  d = load.columns();
+  const RowFactor right(b.count, d, [&](i64 lo, i64 hi, double* x) { load.plain(b.rows + lo, hi - lo, there, x); }, threads);
   return parallel_sum(a.count, 64, threads_for(a.count * b.count * d, i64{1} << 18, threads), [&](i64 lo, i64 hi) {
     Buffer<double> z((hi - lo) * d), y((hi - lo) * b.count);
-    load.centred(a.rows + lo, hi - lo, a.mean, z.data());
+    load.plain(a.rows + lo, hi - lo, here, z.data());
     const i64 width = right.multiply(z.data(), hi - lo, y.data(), same ? hi : b.count);
     double sum = 0.0;
     for (i64 i = lo; i < hi; ++i) {
@@ -381,12 +444,16 @@ inline double inner(const Loader& load, const Block& a, const Block& b, i64 d, i
 // v' S v for q vectors v (q x d), from the rows.
 inline void forms(const Loader& load, const Block& b, const double* v, i64 q, i64 d, double* out, int threads) {
   constexpr i64 kPiece = 256;
+  Buffer<double> lifted, middle;
+  v = load.lift(v, q, lifted, threads);
+  const double* mean = load.lift(b.mean, 1, middle, threads);
+  d = load.columns();
   const RowFactor right(q, d, [&](i64 lo, i64 hi, double* x) { std::copy(v + lo * d, v + hi * d, x); }, threads);
   const i64 pieces = (b.count + kPiece - 1) / kPiece;
   Buffer<double> part(pieces * q);
   parallel_for(b.count, kPiece, threads_for(b.count * d * (q + 1), i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
     Buffer<double> z((hi - lo) * d), y((hi - lo) * q);
-    load.centred(b.rows + lo, hi - lo, b.mean, z.data());
+    load.plain(b.rows + lo, hi - lo, mean, z.data());
     right.multiply(z.data(), hi - lo, y.data(), q);
     double* own = part.data() + lo / kPiece * q;
     for (i64 t = 0; t < hi - lo; ++t) {
@@ -399,6 +466,213 @@ inline void forms(const Loader& load, const Block& b, const double* v, i64 q, i6
   }
 }
 
+// ------------------------------------------------------------ along a line
+namespace detail {
+
+using Wide = unsigned __int128;
+
+// Whole numbers fall into 2^kFine bins for every doubling of their size, on
+// either side of zero; bins ascend with the numbers.
+constexpr int kFine = 8;
+constexpr i64 kHalf = (62 - kFine + 1) << kFine;  // numbers stay below 2^62
+inline i64 rung(i64 q) {
+  const u64 size = q < 0 ? -static_cast<u64>(q) : static_cast<u64>(q);
+  const int shift = std::max(0, 63 - kFine - std::countl_zero(size | 1));
+  const i64 at = (static_cast<i64>(shift) << kFine) + static_cast<i64>(size >> shift);
+  return q < 0 ? kHalf - at : kHalf + at;
+}
+// Largest number of a bin less the smallest.
+inline double rung_width(i64 bin) {
+  const i64 shift = std::max<i64>(0, (std::abs(bin - kHalf) >> kFine) - 1);
+  return std::ldexp(1.0, static_cast<int>(shift)) - 1.0;
+}
+
+struct Sums {
+  i64 count = 0, sum = 0;
+  Wide square = 0;
+  void add(i64 q) {
+    ++count;
+    sum += q;
+    square += static_cast<Wide>(static_cast<__int128>(q) * q);
+  }
+  void add(const Sums& o) {
+    count += o.count;
+    sum += o.sum;
+    square += o.square;
+  }
+  Sums rest(const Sums& all) const { return {all.count - count, all.sum - sum, all.square - square}; }
+  double mean() const { return static_cast<double>(sum) / static_cast<double>(count); }
+  double variance() const {  // exact up to the last division
+    const Wide own = static_cast<Wide>(static_cast<__int128>(sum) * sum);
+    return static_cast<double>(square * static_cast<Wide>(count) - own) / (static_cast<double>(count) * static_cast<double>(count));
+  }
+};
+
+// Reduction of the variance by a cut above the rows of `below`, per row.
+struct Gain {
+  double n, mean;
+  double fall(const Sums& below) const { return static_cast<double>(below.count) * mean - static_cast<double>(below.sum); }
+  double at(double fall, double k) const { return fall * fall / (k * (n - k)); }
+  double operator()(const Sums& below) const { return at(fall(below), static_cast<double>(below.count)); }
+  // Bound for all cuts inside a bin of rows: between its edges the fall lies
+  // above its chord, by at most a quarter of rows times width.
+  double bound(const Sums& below, const Sums& bin, double width) const {
+    const double k0 = static_cast<double>(below.count), m = static_cast<double>(bin.count);
+    const double first = fall(below), slope = mean - bin.mean(), lift = 0.25 * m * width;
+    const auto chord = [&](double k) { return at(std::fabs(first + slope * (k - k0)) + lift, k); };
+    const double lo = std::max(1.0, k0), hi = std::min(n - 1.0, k0 + m);
+    double most = std::max(chord(lo), chord(hi));
+    const double base = first - slope * k0 + lift, still = base * n / (slope * n + 2.0 * base);
+    if (still > lo && still < hi) most = std::max(most, chord(still));
+    return most * (1.0 + 1e-9);
+  }
+};
+
+}  // namespace detail
+
+// The rows of two blocks along a direction v. out[0..3]: cut in two where the
+// variance within both parts is least, the rows below the cut, the squared
+// distance of the two means and the variance of either part; no rows below when
+// all are one point. out[4..5]: sum of the cubed deviations from the mean of
+// each block. `within` bounds the sum of the squared deviations.
+//
+// Positions become whole numbers, so that sums are exact and free of order.
+// Many rows are counted into bins first; only bins that may hold the best cut
+// are looked into.
+inline void line(const Loader& load, const Block& a, const Block& b, const double* v, i64 d, double within, double* out, int threads) {
+  using namespace detail;
+  constexpr i64 kPiece = 256, kSorted = i64{1} << 17;
+  const i64 n = a.count + b.count;
+  std::fill(out, out + 6, 0.0);
+  double apart = 0.0;
+  for (i64 h = 0; h < d; ++h) apart += (b.mean[h] - a.mean[h]) * v[h];
+  const double share = static_cast<double>(b.count) / static_cast<double>(n);
+  const double shift[2] = {-share * apart, (1.0 - share) * apart};  // means of the blocks from the common one
+  const double energy = within + static_cast<double>(a.count) * share * apart * apart;
+  if (!(energy > 0.0)) return;
+  // Deviations add up to at most sqrt(n * energy): below 2^61 in these units.
+  Buffer<double> lifted, middle[2];
+  v = load.lift(v, 1, lifted, threads);
+  const double* mean[2] = {load.lift(a.mean, 1, middle[0], threads), load.lift(b.mean, 1, middle[1], threads)};
+  d = load.columns();
+  const double units = std::ldexp(1.0, std::min(1000, 60 - std::ilogb(std::sqrt(static_cast<double>(n) * energy))));
+  const auto whole = [&](double t) { return static_cast<i64>(std::llrint(std::clamp(t * units, -0x1p61, 0x1p61))); };
+
+  const bool sorted = n <= kSorted;
+  Buffer<u64> key(sorted ? n : 0);
+  Buffer<u16> bin(sorted ? 0 : n);
+  std::vector<Buffer<Sums>> own(static_cast<std::size_t>(threads));
+  constexpr u64 kSign = u64{1} << 63;
+  i64 first = 0;
+  for (const Block* one : {&a, &b}) {
+    const double from = shift[first > 0];
+    out[4 + (first > 0)] = 0.0;
+    std::vector<double> cube(static_cast<std::size_t>((one->count + kPiece - 1) / kPiece), 0.0);
+    parallel_for(one->count, kPiece, threads_for(one->count * d, i64{1} << 16, threads), [&, first](i64 lo, i64 hi, int slot) {
+      std::vector<double> z(static_cast<std::size_t>((hi - lo) * d));
+      load.plain(one->rows + lo, hi - lo, mean[first > 0], z.data());
+      Buffer<Sums>& table = own[static_cast<std::size_t>(slot)];
+      if (!sorted && !table.size()) table.reset(2 * kHalf);
+      double third = 0.0;
+      for (i64 t = lo; t < hi; ++t) {
+        const double u = dot(z.data() + (t - lo) * d, v, d);
+        third += u * u * u;
+        const i64 q = whole(u + from);
+        if (sorted) {
+          key[first + t] = static_cast<u64>(q) ^ kSign;
+        } else {
+          const i64 at = rung(q);
+          bin[first + t] = static_cast<u16>(at);
+          table[at].add(q);
+        }
+      }
+      cube[static_cast<std::size_t>(lo / kPiece)] = third;
+    });
+    for (double c : cube) out[4 + (first > 0)] += c;
+    first += one->count;
+  }
+  Buffer<Sums> table(sorted ? 0 : 2 * kHalf);
+  Sums all;
+  for (const auto& t : own) {
+    for (i64 q = 0; q < t.size(); ++q) table[q].add(t[q]);
+  }
+  own.clear();
+  for (i64 q = 0; q < table.size(); ++q) all.add(table[q]);
+  for (i64 t = 0; t < key.size(); ++t) all.add(static_cast<i64>(key[t] ^ kSign));
+  const Gain gain{static_cast<double>(n), all.mean()};
+
+  std::vector<u8> open(static_cast<std::size_t>(table.size()), 0);
+  if (!sorted) {
+    double best = 0.0;
+    Sums below;
+    for (i64 q = 0; q < table.size(); ++q) {
+      if (!table[q].count) continue;
+      if (below.count) best = std::max(best, gain(below));
+      below.add(table[q]);
+    }
+    below = Sums{};
+    for (i64 q = 0; q < table.size(); ++q) {
+      if (!table[q].count) continue;
+      open[static_cast<std::size_t>(q)] = table[q].count > 1 && rung_width(q) > 0.0 && gain.bound(below, table[q], rung_width(q)) > best;
+      below.add(table[q]);
+    }
+    std::vector<std::vector<u64>> found(static_cast<std::size_t>(threads));
+    first = 0;
+    for (const Block* one : {&a, &b}) {
+      parallel_for(one->count, 16 * kPiece, threads, [&, first](i64 lo, i64 hi, int slot) {
+        std::vector<u32> row;
+        for (i64 t = lo; t < hi; ++t) {
+          if (open[bin[first + t]]) row.push_back(one->rows[t]);
+        }
+        std::vector<double> z(row.size() * static_cast<std::size_t>(d));
+        load.plain(row.data(), static_cast<i64>(row.size()), mean[first > 0], z.data());
+        for (std::size_t t = 0; t < row.size(); ++t) found[static_cast<std::size_t>(slot)].push_back(static_cast<u64>(whole(dot(z.data() + static_cast<i64>(t) * d, v, d) + shift[first > 0])) ^ kSign);
+      });
+      first += one->count;
+    }
+    i64 total = 0;
+    for (const auto& f : found) total += static_cast<i64>(f.size());
+    key.reset(total);
+    total = 0;
+    for (const auto& f : found) total = std::copy(f.begin(), f.end(), key.data() + total) - key.data();
+  }
+  if (key.size()) radix_sort(key, 0, threads);
+
+  // The best cut, over the edges of all bins and the rows of the open ones.
+  Sums below, cut;
+  double best = -1.0;
+  const auto look = [&] {
+    if (!below.count || !(gain(below) > best)) return;
+    best = gain(below);
+    cut = below;
+  };
+  i64 at = 0;
+  const auto walk = [&](i64 end) {  // over the sorted rows up to `end`
+    for (i64 start = at; at < end; ++at) {
+      if (at == start || key[at] != key[at - 1]) look();
+      below.add(static_cast<i64>(key[at] ^ kSign));
+    }
+  };
+  if (sorted) walk(n);
+  for (i64 q = 0; q < table.size(); ++q) {
+    if (!table[q].count) continue;
+    if (open[static_cast<std::size_t>(q)]) {
+      walk(at + table[q].count);
+    } else {
+      look();
+      below.add(table[q]);
+    }
+  }
+  if (!cut.count) return;
+  const Sums above = cut.rest(all);
+  const __int128 far = static_cast<__int128>(above.sum) * cut.count - static_cast<__int128>(cut.sum) * above.count;
+  const double gap = static_cast<double>(far) / (static_cast<double>(cut.count) * static_cast<double>(above.count)) / units;
+  out[0] = static_cast<double>(cut.count);
+  out[1] = gap * gap;
+  out[2] = cut.variance() / units / units;
+  out[3] = above.variance() / units / units;
+}
+
 // l += A S A' for r directions A, given as the right factor A' (d x r).
 inline void add_projected(const Loader& load, const Block& b, const double* axes, const RightFactor& upright, i64 r, i64 d, double* l, int threads) {
   if (b.dense) {
@@ -408,10 +682,19 @@ inline void add_projected(const Loader& load, const Block& b, const double* axes
     for (i64 e = 0; e < r * r; ++e) l[e] += s[e];
     return;
   }
+  Buffer<double> lifted, middle, turned;
+  const double *wide = load.lift(axes, r, lifted, threads), *mean = load.lift(b.mean, 1, middle, threads);
+  d = load.columns();
+  std::unique_ptr<RightFactor> own;
+  if (wide != axes) {
+    turned.reset(d * r);
+    transpose(wide, r, d, turned.data(), threads);
+    own = std::make_unique<RightFactor>(turned.data(), d, r, threads);
+  }
   add_scatter(b.count, r, [&](i64 lo, i64 hi, double* out) {
     std::vector<double> z(static_cast<std::size_t>((hi - lo) * d));
-    load.centred(b.rows + lo, hi - lo, b.mean, z.data());
-    upright.multiply(z.data(), hi - lo, out);
+    load.plain(b.rows + lo, hi - lo, mean, z.data());
+    (own ? *own : upright).multiply(z.data(), hi - lo, out);
   }, l, threads, r * d / 4);
 }
 

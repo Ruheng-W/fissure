@@ -285,18 +285,23 @@ class NearestRemote {
 
   // The queries of a batch, coordinate after coordinate, `stride` rows apart.
   void lay_out(const Slot& s, float* out, i64 stride, double* square) const {
+    constexpr i64 kSide = 16;  // rows turned at once: one cache line of the result
     const i64 d = ref_.d;
-    parallel_for((s.count + 15) / 16, std::max<i64>(1, 4096 / d), threads_, [&](i64 lo, i64 hi, int) {
-      std::vector<double> x(static_cast<std::size_t>(d));
-      std::vector<float> y(static_cast<std::size_t>(16 * d));
-      for (i64 g = lo; g < hi; ++g) {
-        const i64 from = 16 * g, have = std::min<i64>(16, s.count - from);
-        for (i64 t = 0; t < have; ++t) {
-          load_normalized(query_, s.query(from + t), x.data());
-          square[from + t] = squared_norm(x.data(), d);
-          for (i64 h = 0; h < d; ++h) y[static_cast<std::size_t>(h * 16 + t)] = static_cast<float>(x[static_cast<std::size_t>(h)]);
+    parallel_for(s.count, kBatch * std::max<i64>(1, 1024 / d), threads_, [&](i64 lo, i64 hi, int) {
+      std::vector<double> x(static_cast<std::size_t>(kBatch * d));
+      std::vector<float> y(static_cast<std::size_t>(kSide * d));
+      for (i64 a = lo; a < hi; a += kBatch) {
+        const i64 have = std::min(kBatch, hi - a);
+        load_rows(query_, have, [&](i64 t) { return s.query(a + t); }, x.data());
+        for (i64 g = 0; g < have; g += kSide) {
+          const i64 wide = std::min(kSide, have - g);
+          for (i64 t = 0; t < wide; ++t) {
+            const double* row = x.data() + (g + t) * d;
+            square[a + g + t] = squared_norm(row, d);
+            for (i64 h = 0; h < d; ++h) y[static_cast<std::size_t>(h * kSide + t)] = static_cast<float>(row[h]);
+          }
+          for (i64 h = 0; h < d; ++h) std::copy_n(y.data() + h * kSide, wide, out + h * stride + a + g);
         }
-        for (i64 h = 0; h < d; ++h) std::copy_n(y.data() + h * 16, have, out + h * stride + from);
       }
     });
   }
@@ -427,9 +432,17 @@ class NearestRemote {
       Hand& h = hand[static_cast<std::size_t>(slot)];
       if (!h.ready) h.gauge = Gauge(query_, ref_);
       h.ready = true;
+      for (i64 q = a; q < b && kOne && want_[0].measured; ++q) {
+        h.gauge.await(s.query(q));
+        h.gauge.expect(listed[q] & 0x7fffffffu);
+      }
       for (i64 q = a; q < b; ++q) {
         if (kOne && listed[q] >> 31) continue;
         const u32 i = static_cast<u32>(s.query(q));
+        if (kOne && !want_[0].measured) {
+          sink(0, static_cast<i64>(i), listed + q, nullptr, i64{1});
+          continue;
+        }
         for (int w = 0; w < wants_; ++w) {
           const i64 count = kOne ? 1 : static_cast<i64>(s.found.as<u32>()[w * rows + q]);
           measure(w, i, count > room ? ref_.n : count, count > room, listed + (w * rows + q) * room, h);

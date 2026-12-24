@@ -288,6 +288,7 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
     const Source query = select(s, atoms - capacity, [&](i64 i) { return row(other[i]); }, rest);
     Ranking want;
     want.k = 1;
+    want.measured = false;
     nearest(ref, query, &want, 1, threads, [&](int, i64 i, const u32* id, const double*, i64) {
       cell[other[i]] = static_cast<u16>(id[0]);
     });
@@ -311,24 +312,32 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
   Buffer<double> radius(capacity), inner(capacity);
   Buffer<i64> own(capacity);
   parallel_for(capacity, 64, threads, [&](i64 a, i64 b, int) {
-    std::vector<double> x(static_cast<std::size_t>(d)), mean(static_cast<std::size_t>(d));
-    double* m = mean.data();
+    std::vector<double> batch(static_cast<std::size_t>(kBatch * d)), mean(static_cast<std::size_t>(d));
+    i64 at[kBatch];
+    double *m = mean.data(), *x = batch.data();
     for (i64 c = a; c < b; ++c) {
       i64 have = 0;
       double wide = 0.0;
       for (i64 t = start[c]; t < start[c + 1]; ++t) {
-        load_normalized(s, row(member[t]), x.data());
+        const i64 q = (t - start[c]) % kBatch;
+        if (!q) {
+          const i64 size = std::min(kBatch, start[c + 1] - t);
+          for (i64 e = 0; e < size; ++e) at[e] = starts ? starts[member[t + e]] : static_cast<i64>(member[t + e]);
+          follow(order, at, size);
+          load_batch(s, at, size, x);
+        }
+        const double* z = x + q * d;
         const i64 w = weight(member[t]);
         const i64 total = have + w;
         if (!have) {
-          std::copy(x.begin(), x.end(), m);
+          std::copy_n(z, d, m);
         } else {
           const double scale = static_cast<double>(w) / static_cast<double>(total);
           double d2 = 0.0;
           for (i64 k = 0; k < d; ++k) {
-            const double delta = x[static_cast<std::size_t>(k)] - m[k];
+            const double delta = z[k] - m[k];
             m[k] += delta * scale;
-            d2 += delta * (x[static_cast<std::size_t>(k)] - m[k]);
+            d2 += delta * (z[k] - m[k]);
           }
           wide += static_cast<double>(w) * d2;
         }
@@ -340,9 +349,9 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
       const u32 to = entry[static_cast<std::size_t>(c)];
       if (!(to & kOwn)) continue;
       // A cell of one row is that row, to the bit.
-      if (start[c + 1] - start[c] == 1) load_raw(s, row(member[start[c]]), x.data());
-      else for (i64 k = 0; k < d; ++k) x[static_cast<std::size_t>(k)] = s.origin[k] + s.unit * (m[k] + s.mean[k]);
-      std::copy(x.begin(), x.end(), table + static_cast<i64>(to ^ kOwn) * d);
+      double* out = table + static_cast<i64>(to ^ kOwn) * d;
+      if (start[c + 1] - start[c] == 1) load_raw(s, row(member[start[c]]), out);
+      else for (i64 k = 0; k < d; ++k) out[k] = s.origin[k] + s.unit * (m[k] + s.mean[k]);
     }
   });
   std::vector<u32> rank(static_cast<std::size_t>(capacity));

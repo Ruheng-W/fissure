@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import math
+from scipy import sparse
+from scipy.sparse.csgraph import connected_components
+from scipy.special import expit, log_ndtr
 import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from numba import njit
 from scipy.linalg import LinAlgWarning as _LinAlgWarning, solve as _solve_spd
-from scipy.special import expit, log_ndtr
 
-from scipy.sparse.csgraph import connected_components
 from ._propose import _groups, _multilevel, contract
 from ._support import tiles
 
@@ -129,112 +130,93 @@ class _Moments:
         )
 
 
-def _block_scale_ridge(block, variance, other, delta):
-    """Scale-standardized single-block ridge radial predictor returning (G, d_hat)."""
-    if variance <= 0.0 or block.mean.size == 0:
-        return 0.0, 0.0
-    unit = math.sqrt(variance)
-    if not math.isfinite(unit) or unit <= 0.0:
-        return 0.0, 0.0
-    inv = 1.0 / unit
-    inv2 = inv * inv
-    if not math.isfinite(inv2):
-        return 0.0, 0.0
-    d_n = delta * inv
-    gradient = (block.radial / variance) * (inv / block.count)
-    step = float(np.max(np.abs(gradient)))
-    if not math.isfinite(step) or step <= 0.0:
-        return 0.0, 0.0
-    axis = gradient / step
-    norm = float(np.linalg.norm(axis))
-    if not math.isfinite(norm) or norm <= 0.0:
-        return 0.0, 0.0
-    axis /= norm
-    error = d_n - float(axis @ d_n) * axis
-    error -= float(axis @ error) * axis
-    c_b = inv2 / block.count
-    c_b2 = inv2 / (block.count * block.count)
-    c_o2 = inv2 / (other.count * other.count)
-    # Exact algebraic identity for unit axis: tr((I - aa^T) S (I - aa^T)) = tr(S) - a^T S a.
-    transverse_trace = c_b * (block.trace() - block.quad(axis))
-    risk = float(error @ error) * max(0.0, transverse_trace)
-    uncertainty = c_b * (c_b2 * block.inner(block) + c_o2 * block.inner(other))
-    axial = max(0.0, c_b * block.quad(d_n))
-    total = axial + uncertainty + risk
-    if not math.isfinite(total) or total <= 0.0:
-        return 0.0, 0.0
-    cross = float(gradient @ d_n)
-    if not math.isfinite(cross):
-        return 0.0, 0.0
-    scale_t = math.sqrt(total)
-    if not math.isfinite(scale_t) or scale_t <= 0.0:
-        return 0.0, 0.0
-    ratio = cross / scale_t
-    g_val = ratio * ratio
-    d_hat = (ratio / scale_t) * float(d_n @ d_n)
-    if not math.isfinite(g_val) or not math.isfinite(d_hat):
-        return 0.0, 0.0
-    return g_val, d_hat
+def _direction(vector):
+    """Length and unit direction of a vector; a zero or unrepresentable one has none."""
+    step = float(np.max(np.abs(vector), initial=0.0))
+    if not 0.0 < step < math.inf:
+        return 0.0, np.zeros_like(vector)
+    scaled = vector / step
+    norm = float(np.linalg.norm(scaled))
+    return step * norm, scaled / norm
 
 
-def _chord_overlap(left, right, delta):
-    """Exact 1D Gaussian-split excess likelihood ratio exp(-2 * max(0, F_1D - 2/(pi - 2))) in [0, 1]."""
-    if left.mean.size == 0:
-        return 1.0
-    step = float(np.max(np.abs(delta)))
-    if not math.isfinite(step) or step <= 0.0:
-        return 1.0
-    scaled = delta / step
-    s_norm = float(np.linalg.norm(scaled))
-    if not math.isfinite(s_norm) or s_norm <= 0.0:
-        return 1.0
-    axis = scaled / s_norm
-    s2_l = max(0.0, left.quad(axis) / left.count)
-    s2_r = max(0.0, right.quad(axis) / right.count)
-    total_n = left.count + right.count
-    p_l = left.count / total_n
-    p_r = right.count / total_n
-    inv_step = 1.0 / step
-    within = (p_l * s2_l + p_r * s2_r) * (inv_step * inv_step)
-    between = p_l * p_r * (s_norm * s_norm)
-    if not math.isfinite(within) or not math.isfinite(between) or between <= 0.0:
-        return 1.0
-    if within <= 0.0:
-        return 0.0
-    f_1d = between / within
-    f_gauss = 2.0 / (math.pi - 2.0)
-    if f_1d <= f_gauss:
-        return 1.0
-    return math.exp(-2.0 * (f_1d - f_gauss))
+def _halves(t):
+    """Cut sorted positions in two where the variance within both parts is least.
 
-def _adjusted_scale_distance(left, right, av, bv, delta, rank):
-    """Conjugate residualization & variance inflation weighted by 1D Gaussian-split excess likelihood ratio."""
-    if not math.isfinite(av) or not math.isfinite(bv) or av <= 0.0 or bv <= 0.0 or left.mean.size == 0:
+    Returns the number of rows below the cut, the squared distance of the two
+    means and the variance of either part; no rows below if all are one point.
+    """
+    t = t - t.mean()
+    below = np.arange(1, len(t))
+    gain = np.cumsum(t)[:-1] ** 2 / (below * (len(t) - below))
+    gain[t[1:] == t[:-1]] = -1.0
+    if not len(gain) or gain.max() < 0.0:
+        return 0, 0.0, 0.0, 0.0
+    cut = int(np.argmax(gain)) + 1
+    low, high = t[:cut], t[cut:]
+    return cut, float(high.mean() - low.mean()) ** 2, float(low.var()), float(high.var())
+
+
+def _one_mode(n, below, gap2, low, high):
+    """Affinity of what separates the two halves beyond the reach of one mode.
+
+    The cut has the least variance within the halves, so both means lie
+    r = sqrt(gap2) / 2 from it. If the rows have one mode, the density falls
+    away from the cut on the side without it. That half is a mixture of uniform
+    laws from the cut on: its variance is at least r^2 / 3 (Khintchine), and its
+    density at the cut at least its mass over 2 r. The other half keeps that
+    density up to the mode, and has the least variance with an atom there. With
+    rho the lighter over the heavier mass and s = sqrt(1 - rho) this gives
+        v_light >= r^2 / 3,   v_heavy >= r^2 rho (1 + 3 s) / (3 (1 + s)^3),
+    and nothing sharper: both are attained.
+    """
+    if not below:
+        return 1.0
+    light, heavy = (low, high) if 2 * below <= n else (high, low)
+    rho = min(below, n - below) / max(below, n - below)
+    s = math.sqrt(1.0 - rho)
+    excess = gap2 - 12.0 * min(light, heavy * (1.0 + s) ** 3 / (rho * (1.0 + 3.0 * s)))
+    if excess <= 0.0:
+        return 1.0
+    return math.exp(-0.25 * excess / (low + high)) if low + high > 0.0 else 0.0
+
+
+def _spread_distance(left, right, av, bv, along, length, axis, rank, line):
+    """Negative log overlap of the spreads of two blocks.
+
+    Either each block has a spread of its own, or both belong to one population
+    whose spread changes along the line of their centres. In that case
+    - the rows on the line have one mode. Two parts of it may differ in their
+      variance along the line as they like,
+    - across the line, the mean slope of the log variance between the centres
+      lies between the slopes inside the two blocks,
+    - the gradient of the spread inside the blocks runs along the line; count
+      the share of it that does.
+    """
+    if not (0.0 < av < math.inf and 0.0 < bv < math.inf) or not left.mean.size:
         return 0.0
-    shape = _scale_distance(av, bv, left.count, right.count, rank)
-    if not math.isfinite(shape) or shape <= 0.0:
-        return 0.0
-    log_gap = math.log(av / bv)
-    if not math.isfinite(log_gap) or log_gap == 0.0:
-        return shape
-    overlap = _chord_overlap(left, right, delta)
-    if overlap <= 0.0:
-        return shape
-    g_l, dh_l = _block_scale_ridge(left, av, right, delta)
-    g_r, dh_r = _block_scale_ridge(right, bv, left, delta)
-    f_l = min(1.0, dh_l / log_gap) if dh_l * log_gap > 0.0 else 0.0
-    f_r = min(1.0, dh_r / log_gap) if dh_r * log_gap > 0.0 else 0.0
-    c_m = 0.5 * rank * overlap
-    s_l = c_m * g_l * f_l
-    s_r = c_m * g_r * f_r
-    prec = s_l + s_r
-    if prec <= 0.0:
-        return shape
-    d_hat = (s_l * dh_l + s_r * dh_r) / (1.0 + prec)
-    theta = log_gap if abs(d_hat) >= abs(log_gap) else d_hat
-    half = 0.5 * theta
-    res_shape = _scale_distance(av * math.exp(-half), bv * math.exp(half), left.count, right.count, rank)
-    return min(shape, res_shape) / (1.0 + prec)
+    apart = _scale_distance(av, bv, left.count, right.count, rank)
+    if not apart > 0.0 or length <= 0.0:
+        return max(0.0, apart)
+    rows = line()
+    halves, cubes = _halves(np.sort(np.concatenate(rows))), [float(np.sum((t - t.mean()) ** 3)) for t in rows]
+    across, slopes = [], []
+    for block, variance, form, cube in zip((left, right), (av, bv), along, cubes):
+        rest = variance - form / block.count
+        moment = float(block.radial @ axis) - cube
+        across.append(rest)
+        slopes.append(length * moment / (form * rest) if form * rest > 0.0 else 0.0)
+    ratio = math.log(across[0]) - math.log(across[1]) if min(across) > 0.0 else 0.0
+    half = 0.5 * (ratio - min(max(ratio, min(slopes)), max(slopes)))
+    if abs(2.0 * half) >= abs(math.log(av) - math.log(bv)):
+        return apart  # the trend explains nothing
+    joint = min(apart, _scale_distance(math.exp(half), math.exp(-half), left.count, right.count, rank))
+    share = float(_direction(left.radial / av + right.radial / bv)[1] @ axis) ** 2
+    share *= _one_mode(left.count + right.count, *halves)
+    if share <= 0.0:
+        return apart
+    rest = math.log1p(-share) if share < 1.0 else -math.inf
+    return float(-np.logaddexp(math.log(share) - joint, rest - apart))
 
 
 def _blocks(x, labels, owner):
@@ -255,6 +237,7 @@ def _log_odds(p):
     return math.log(p) - math.log1p(-p) if p > 0.0 else -math.inf
 
 
+@njit(cache=True, nogil=True)
 def _haar_variance(scatter, df):
     """Variance of m times the normalized squared-radius concentration.
 
@@ -363,23 +346,33 @@ def _scale_distance(av, bv, a, b, rank):
 
 
 def _shape_moments(within, axes):
-    """Angular covariance and the energy outside the centre subspace.
-
-    The squared Frobenius norm of the orthogonal remainder is precisely
-    the missing squared norm of the projection. Measure the remainder
-    directly, even when the projection carries essentially all the energy.
-    """
-    d = len(within)
+    """A normalized scatter matrix on the axes of the centres, and its energy outside of them."""
     tensor = within / within.trace()
     shape = axes @ tensor @ axes.T
-    off = mass = 0.0
-    if len(axes) < d:
-        omitted = tensor - axes.T @ shape @ axes
-        off = np.sum(omitted * omitted)
-        mass = omitted.trace()
-    tensor.flat[:: d + 1] -= 1.0 / d
-    anisotropy = np.sum(tensor * tensor)
-    return shape, off, anisotropy + mass / d
+    omitted = tensor - axes.T @ shape @ axes
+    return shape, float(np.sum(omitted * omitted)) if len(axes) < len(within) else 0.0
+
+
+@dataclass
+class _Contact:
+    """The terms of a merge test that depend on the two blocks alone."""
+
+    base: float
+    residual: float
+    spread: float
+    innovation: float
+    missing: float
+    memory: float
+    resolved: float
+    noise: float
+
+    def overlap(self):
+        odds = self.residual * self.missing
+        chart = 0.0
+        if math.isfinite(odds):
+            chart = np.logaddexp(math.log(odds) if odds else -math.inf, -self.spread) - math.log1p(odds)
+        chart += self.memory - math.log1p(self.innovation / (1.0 + self.residual))
+        return float(np.logaddexp(self.noise, max(self.resolved, chart)))
 
 
 @dataclass
@@ -387,181 +380,18 @@ class _Background:
     variance: float
     rank: float
     spectrum: np.ndarray
-    log_noise: float
+    local_model: dict
     root_counts: np.ndarray
     directions: np.ndarray
     power: np.ndarray
     axes: np.ndarray
     scale_field: np.ndarray
-    local_model: dict = None
+    rows: tuple  # the measure, its rows block after block, and where each block starts
 
-    def _innovation(self, left, right, log_noise=None):
-        """Measure the displacement unexplained by the other chart directions.
-
-        If M contains sqrt(count) times each proposed centre and b is a unit
-        contrast, M.T b is the displacement times sqrt(mass). Project b out
-        of M *before* using the other displacements to estimate covariance.
-        A one-rank inverse update evaluates this in the fixed basis of M.
-        """
-        a, b = left.count, right.count
-        mass = a * b / (a + b)
-        contrast = np.zeros_like(self.root_counts)
-        contrast[list(left.members)] = math.sqrt(mass) / a
-        contrast[list(right.members)] = -math.sqrt(mass) / b
-        contrast *= self.root_counts
-        projection = self.directions.T @ contrast
-        # A complete contrast basis has no orthogonal complement. Do not
-        # contaminate a vanishing denominator with a squared rounding error.
-        unexplained = 0.0
-        if len(projection) < len(contrast) - 1:
-            remainder = contrast - self.directions @ projection
-            unexplained = remainder @ remainder
-
-        d = left.mean.size
-        iso = 2.0 * self.variance / d
-        if left.factor is None and right.factor is None:
-            scatter = left.scatter + right.scatter
-            scatter.flat[:: d + 1] += iso
-            pair_scatter = scatter.copy()
-            trace = scatter.trace()
-            square = np.sum(scatter * scatter)
-            # The orthogonal decomposition W = tr(W) I/d + W° gives the
-            # fractions of squared scatter explained by radial and directional
-            # variation. Charge only the latter to the other chart directions.
-            scatter.flat[:: d + 1] -= trace / d
-            directional = np.sum(scatter * scatter) / square
-        else:
-            pair_scatter = None
-            tr0 = left.trace() + right.trace()
-            trace = tr0 + 2.0 * self.variance
-            s0_sq = left.inner(left) + right.inner(right) + 2.0 * left.inner(right)
-            square = s0_sq + 2.0 * iso * tr0 + (iso * iso) * d
-            # (S_0 + iso*I) - ((tr0 + d*iso)/d)*I = S_0 - (tr0/d)*I identically.
-            directional = max(0.0, s0_sq - (tr0 * tr0) / d) / square
-        variance = trace / ((a + b) * self.rank)
-        spherical = trace**2 / (d * square)
-        ratio = self.power / (variance + directional * self.power)
-        loss = directional * ratio
-        kept = variance / (variance + directional * self.power)
-        weights = projection**2
-        # The denominator is 1 - weights @ loss. Its positive expansion
-        # remains accurate when a contrast almost spans its own direction.
-        denominator = unexplained + weights @ kept
-        energy = (len(contrast) - 1) * (weights @ ratio) / denominator
-        increment = (weights @ (kept * loss)) / denominator
-        # A = v (v I + residual scatter)^{-1}. Under the reference,
-        # expected quadratic energy is tr(A). A fractional increase in
-        # variance has Fisher information tr(A^2) / 2. Compute both after
-        # the same rank-one downdate, including the unobserved directions.
-        untouched = d - len(kept)
-        dimension = untouched + kept.sum() + increment
-        second = (weights @ (kept**2 * loss)) / denominator
-        information = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
-        # Score of the held-out displacement under the other motion modes.
-        # A = v (vI + C)^-1. Choose isotropic Gaussian perturbations h in
-        # feature space with E||A h||² equal to one stationary variance
-        # per effective direction. The characteristic function of the
-        # linear score perturbation gives exp(-Var/2) per crossing.
-        displacement = self.axes @ (left.mean - right.mean)
-        delivered = displacement * (kept / denominator)
-        score2 = mass * (delivered @ delivered) / variance**2
-        jitter = self.variance / (2.0 * information * self.rank)
-        phase = jitter * score2
-
-        # Let S be the fixed within-region covariance, normalized by trace.
-        # For two standard normal vectors with cross-covariance H = I - A,
-        # the lag-one covariance of their S energies is 2 tr(S H S H).
-        # Compare to forgetting the orientation of the second observation
-        # (a uniformly rotated S has expectation I/d). The variance of
-        # either energy, before averaging, is 2/rank.
-        #
-        # Evaluate one MINUS the correlation. In the centre subspace
-        # write L for the projection of S and D for that of A. Then
-        # ||L||² - tr(L H L H) = 2 tr(D L²) - tr((D L)²), and similarly
-        # tr(L) - tr(L H²) = 2 tr(D L) - tr(D² L). Both subtractions
-        # retain at least half the first term because 0 <= D <= I.
-        # Evaluate energy-memory persistence using the current merged pair's
-        # own normalized scatter (rather than stale pre-merge proposal scatter).
-        pair_rank = trace**2 / square
-        if pair_scatter is not None:
-            shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
-        elif left.factor is not None and right.factor is not None:
-            # Exact low-rank _shape_moments without materializing a (d, d) matrix:
-            # decompose Z = Z_par + Z_perp against self.axes so every remainder
-            # contribution is a sum of non-negative terms (zero cancellation).
-            axes = self.axes
-            inv_tr = 1.0 / trace
-            a_iso = iso * inv_tr
-            shape = (left.gram(axes) + right.gram(axes)) * inv_tr
-            shape.flat[:: len(axes) + 1] += a_iso
-            anisotropy = directional * (square * inv_tr * inv_tr)
-            off = rem_mass = 0.0
-            if len(axes) < d:
-                pieces = [p for p in (left.factor, right.factor) if len(p)]
-                rem_d = d - len(axes)
-                if pieces:
-                    z_mat = np.vstack(pieces) * math.sqrt(inv_tr)
-                    z_par_c = z_mat @ axes.T
-                    z_perp = z_mat - z_par_c @ axes
-                    g_perp = z_perp @ z_perp.T
-                    tr_perp = float(np.trace(g_perp))
-                    g_par = z_par_c @ z_par_c.T
-                    off = (
-                        float(np.sum(g_perp * g_perp))
-                        + 2.0 * a_iso * tr_perp
-                        + (a_iso * a_iso) * rem_d
-                        + 2.0 * float(np.sum(g_perp * g_par))
-                    )
-                    rem_mass = tr_perp + a_iso * rem_d
-                else:
-                    off = (a_iso * a_iso) * rem_d
-                    rem_mass = a_iso * rem_d
-            radial_off = anisotropy + rem_mass / d
-        else:
-            pair_scatter = left.to_dense() + right.to_dense()
-            pair_scatter.flat[:: d + 1] += iso
-            shape, off, radial_off = _shape_moments(pair_scatter, self.axes)
-        update = np.sqrt(kept * loss / denominator) * projection
-        response = kept[:, None] * shape + np.outer(update, update @ shape)
-        first = np.sum(response * shape)
-        final = np.sum(response * response.T)
-        full = pair_rank * (off + 2.0 * first - final)
-        repeated = kept @ response.diagonal() + update @ (response @ update)
-        radial = pair_rank * (radial_off + (2.0 * response.trace() - repeated) / d)
-
-        def log_time(lost):
-            # Markov projection onto energy: sum the two-sided correlation
-            # of the scalar walk. A round trip traverses both crossings.
-            tiny = np.finfo(float).tiny
-            gap = max(-math.expm1(-phase) + math.exp(-phase) * lost, tiny)
-            return math.log(max(2.0 - gap, tiny)) - math.log(gap)
-
-        duration = log_time(full) - log_time(radial)
-        # Information in the common scale, relative to a spherical cloud
-        # of the same dimension, is proportional to participation rank.
-        # Profile that scale over n residual units and one new contrast.
-        # Variance can only increase under the alternative.
-        excess = max(0.0, energy / dimension - 1.0)
-        units = a + b + 1
-        gain = units * math.log1p(excess / units) - math.log1p(excess)
-        evidence = information * spherical * gain
-        entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
-        # The contrast under study estimates a whole covariance change.
-        # Its Wishart mean-square error, relative to the squared matrix
-        # norm, is 1 + rank per independent residual. The other k-2
-        # contrasts need only log-scale estimates, with error 2/rank.
-        field = self.scale_field
-        risk = 1.0 + self.rank + 2.0 * (len(contrast) - 2) / self.rank
-        share = (contrast @ field)**2 / (field @ field + risk)
-        # For a symmetric covariance perturbation H, the information
-        # retained by A is tr(A H A H) / tr(H H). Averaging over an
-        # orthonormal basis of symmetric matrices gives this fraction.
-        visible = (dimension**2 + 2.0 * information) / (d * (d + 1))
-        missing = 1.0 - share * visible
-        ln = self.log_noise if log_noise is None else log_noise
-        noise = ln + math.log(missing)
-        cost = expit(-noise) * np.logaddexp(0.0, evidence - entropy) / mass
-        return cost, missing, noise, duration
+    def _positions(self, block, axis):
+        """Rows of a block along a direction."""
+        x, order, start = self.rows
+        return np.concatenate([tile @ axis for b in block.members for tile in x.blocks(order[start[b]:start[b + 1]])])
 
     def _local_context(self, left, right, has_external):
         """Return (local_origin, local_log_noise) weighted by 1 / (1 + eta) on Q_mod."""
@@ -621,48 +451,81 @@ class _Background:
         ln_loc = infl + math.log(-math.expm1(-infl)) - max(0.0, g_loc) - max(0.0, g_gab)
         return mu0, ln_loc
 
-    def _overlap_terms(self, left, right, has_external=True):
-        """Residual-independent terms of the shared-geometry log overlap."""
-        mu0, log_noise = self._local_context(left, right, has_external)
-        av = (left.trace() + self.variance) / left.count
-        bv = (right.trace() + self.variance) / right.count
-        spread = av + bv
-        d_left = left.mean - mu0
-        d_right = right.mean - mu0
-        scale = float(d_left @ d_left + d_right @ d_right) / spread
-        delta = left.mean - right.mean
-        distance = 0.25 * self.rank * float(delta @ delta) / spread
-        shape = _adjusted_scale_distance(left, right, av, bv, delta, self.rank)
-        background = 0.25 * np.log1p(self.rank * scale * self.spectrum).sum()
-        fraction = scale / (1.0 + scale)
-        information = 0.5 * self.rank * fraction * fraction
-        log_precision = math.log(information) - math.log1p(information) if information else -math.inf
-        resolved = log_precision + background - distance - shape
-        innovation, missing, noise, duration = self._innovation(left, right, log_noise=log_noise)
-        resolved -= innovation
-        return resolved, shape, innovation, missing, noise, duration
 
-    @staticmethod
-    def _eval_overlap(terms, residual, persist=1.0):
-        # The odds of an unresolved scale on a chart are the energy
-        # orthogonal to the observed step relative to the unit energy
-        # along it: C*R - 1, conditioned on the 2-state walk persistence
-        # rho_1 = 1 - W_ind(A,B) / mass (zero/negative on pure anti-communities).
-        resolved, shape, innovation, missing, noise, duration = terms
-        if persist <= 0.0:
-            chart = 0.0
-        else:
-            odds = (residual / persist) * missing
-            if not math.isfinite(odds):
-                chart = 0.0
-            else:
-                log_odds = math.log(odds) if odds else -math.inf
-                chart = np.logaddexp(log_odds, -shape) - math.log1p(odds)
-        # An observed jump pays the full unexplained displacement. Along
-        # a chart only the aligned rate is observable; averaging its
-        # survival over unit exponential time gives 1 / (1 + rate).
-        chart += duration - math.log1p(innovation / (1.0 + residual))
-        return float(np.logaddexp(noise, max(resolved, chart)))
+    def contact(self, left, right, base, residual, has_external=True):
+        a, b, d = left.count, right.count, left.mean.size
+        mass = a * b / (a + b)
+        av, bv = (left.trace() + self.variance) / a, (right.trace() + self.variance) / b
+        delta = left.mean - right.mean
+        length, axis = _direction(delta)
+        along = left.quad(axis), right.quad(axis)
+        spread = _spread_distance(
+            left, right, av, bv, along, length, axis, self.rank,
+            lambda: [self._positions(block, axis) for block in (left, right)],
+        )
+
+        # Two centres drawn around that of the walk against one.
+        mu0, local_noise = self._local_context(left, right, has_external)
+        out_left, out_right = left.mean - mu0, right.mean - mu0
+        scale = float(out_left @ out_left + out_right @ out_right) / (av + bv)
+        prior = 0.25 * np.log1p(self.rank * scale * self.spectrum).sum()
+        information = 0.5 * self.rank * (scale / (1.0 + scale)) ** 2
+        precision = math.log(information) - math.log1p(information) if information else -math.inf
+        distance = 0.25 * self.rank * float(delta @ delta) / (av + bv)
+
+        # The displacement against the motions of all other contrasts.
+        contrast = np.zeros_like(self.root_counts)
+        contrast[list(left.members)] = math.sqrt(mass) / a
+        contrast[list(right.members)] = -math.sqrt(mass) / b
+        contrast *= self.root_counts
+        projection = self.directions.T @ contrast
+        unexplained = 0.0
+        if len(projection) < len(contrast) - 1:
+            remainder = contrast - self.directions @ projection
+            unexplained = remainder @ remainder
+        iso = 2.0 * self.variance / d
+        scatter = left.to_dense() + right.to_dense()
+        scatter.flat[:: d + 1] += iso
+        trace, square = scatter.trace(), float(np.sum(scatter * scatter))
+        level = scatter.copy()
+        level.flat[:: d + 1] -= trace / d
+        directional = float(np.sum(level * level)) / square
+        variance = trace / ((a + b) * self.rank)
+        spherical = trace**2 / (d * square)
+        ratio = self.power / (variance + directional * self.power)
+        loss = directional * ratio
+        kept = variance / (variance + directional * self.power)
+        weights = projection**2
+        denominator = unexplained + weights @ kept
+        energy = (len(contrast) - 1) * (weights @ ratio) / denominator
+        increment = (weights @ (kept * loss)) / denominator
+        untouched = d - len(kept)
+        dimension = untouched + kept.sum() + increment
+        second = (weights @ (kept**2 * loss)) / denominator
+        fisher = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
+        # The displacement first makes up for the variance missing along its line.
+        lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
+        excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)
+        units = a + b + 1
+        gain = units * math.log1p(excess / units) - math.log1p(excess)
+        entropy = math.lgamma(a + b + 1) - math.lgamma(a + 1) - math.lgamma(b + 1)
+        innovation = float(np.logaddexp(0.0, fisher * spherical * gain - entropy)) / mass
+
+        field = self.scale_field
+        missing = 1.0 - (contrast @ field) ** 2 / (field @ field + 1.0 + self.rank)
+
+        # How long the walk remembers its energy.
+        delivered = (self.axes @ delta) * (kept / denominator)
+        phase = self.variance / (2.0 * fisher * self.rank) * mass * float(delivered @ delivered) / variance**2
+        shape, off = _shape_moments(scatter, self.axes)
+        update = np.sqrt(kept * loss / denominator) * projection
+        response = kept[:, None] * shape + np.outer(update, update @ shape)
+        seen = 2.0 * np.sum(response * shape) - np.sum(response * response.T)
+        tiny = np.finfo(float).tiny
+        gap = max(-math.expm1(-phase) + math.exp(-phase) * (trace**2 / square * (off + seen)), tiny)
+        memory = math.log(max(2.0 - gap, tiny)) - math.log(gap)
+        resolved = precision + prior - distance - spread - innovation
+        return _Contact(base, residual, spread, innovation, missing, memory, resolved, local_noise + math.log(missing))
 
 
 def _sum_scatter(parts, d):
@@ -976,7 +839,12 @@ def _background(x, eigenvalues, labels, owner, quotient, volume, w, state=None):
         "mod_of_cand": mod_of_cand,
         "km": km,
     }
-    return parts, _Background(radius2, rank, spectrum, uncertainty, *factors, field, local_model)
+    block = labels[owner[x.order]]
+    order = np.argsort(block, kind="stable")
+    start = np.r_[0, np.cumsum(np.bincount(block, minlength=len(parts)))]
+    return parts, _Background(
+        radius2, rank, spectrum, local_model, *factors, _scale_field(parts, radius2), (x, order, start),
+    )
 
 
 def _dot(x, y):
@@ -1012,11 +880,15 @@ def _voltage(energy, injection, n):
         x[n:] -= second * _dot(second, x[n:])
         return x
 
-    r = project(inv * (injection - boundary))
+    in_term = inv * injection
+    out_term = inv * boundary
+    size = _dot(in_term, in_term) + _dot(out_term, out_term)
+    r = project(in_term - out_term)
     direction = r.copy()
     solution = np.zeros_like(r)
     rr = _dot(r, r)
-    tolerance = np.finfo(float).eps * rr
+    eps = np.finfo(float).eps
+    tolerance = eps * max(rr, eps * size)
     value = 0.0
     while rr > tolerance:
         product = direction - inv * (energy @ (inv * direction))
@@ -1100,6 +972,57 @@ def _interface(variation, voltage, current, volumes, mass, resistance, cut):
     return best / mean_flow
 
 
+def _mouth(w, energy, variation, own, others):
+    """Geometry of one block against the others as one conductor without end.
+
+    The current enters over the volume of the block and leaves through its
+    contacts e with the others, which lie at zero. As for a pair, the jump at
+    the boundary is eliminated: with C = sum(e) and L the Laplacian inside,
+        (L + diag(e) - e e'/C) z = q - e/C,   C R = 1 + C (q - e/C)' z.
+    """
+    inside = energy[own][:, own]
+    out = np.asarray(energy[own][:, others].sum(axis=1)).ravel()
+    far = np.asarray(variation[own][:, others].sum(axis=1)).ravel()
+    volume = np.asarray(w[own][:, own].sum(axis=1)).ravel() + np.asarray(w[own][:, others].sum(axis=1)).ravel()
+    conductance, mass = float(out.sum()), float(volume.sum())
+    current, boundary = volume / mass, out / conductance
+    degree = np.asarray(inside.sum(axis=1)).ravel() + out
+    inv, null = 1.0 / np.sqrt(degree), np.sqrt(degree / degree.sum())
+    column = boundary * math.sqrt(conductance) * inv
+    r = inv * (current - boundary)
+    r -= null * _dot(null, r)
+    direction, solution, rr, value = r.copy(), np.zeros_like(r), _dot(r, r), 0.0
+    tolerance = np.finfo(float).eps * rr
+    while rr > tolerance:
+        product = direction - inv * (inside @ (inv * direction)) - column * _dot(column, direction)
+        product -= null * _dot(null, product)
+        curvature = _dot(direction, product)
+        if not curvature > 0.0:
+            raise ArithmeticError("The connected diffusion operator lost positive curvature.")
+        step = rr / curvature
+        value += conductance * step * rr
+        solution += step * direction
+        r -= step * product
+        r -= null * _dot(null, r)
+        update = _dot(r, r)
+        direction = r + direction * (update / rr)
+        rr = update
+    voltage = solution * inv * conductance
+    voltage += 1.0 - _dot(boundary, voltage)
+    # Contours, from the ground up. It takes the whole current and has no end.
+    order = np.argsort(voltage, kind="stable")
+    width = np.diff(voltage[order])
+    flow = 1.0 - np.cumsum(current[order])[:-1]
+    suffix = np.cumsum(volume[order][::-1])[-2::-1]
+    area = _contour_areas(*(lambda v: (v.indptr, v.indices, v.data))(variation[own][:, own].tocsr()), order)
+    area = area + np.cumsum(far[order][::-1])[-2::-1]
+    alignment = flow**4 * mass / suffix
+    use = (width > 0) & (alignment > 0)
+    best = np.min(area[use] / alignment[use], initial=far.sum())
+    transported = voltage[order[0]] + _dot(flow * flow, width)
+    return value, conductance, best / (transported / (1.0 + value)), mass
+
+
 def _dc_bypass(links, i, j, ext_arr):
     """Exact DC Schur-complement parallel bypass factor kappa = C_DC(i, j) / Q_ij.
 
@@ -1152,53 +1075,39 @@ def _dc_bypass(links, i, j, ext_arr):
     return 1.0 + max(0.0, bypass) / c_dir
 
 
-def _merge_base(w, energy, variation, left, right, background, a, b, log_clock, has_external):
-    """Induced heat-content geometry and base support for one adjacent pair."""
-    rows = np.concatenate((left, right))
-    n = len(left)
-    w_sub = w[rows][:, rows]
-    volume = np.asarray(w_sub.sum(axis=1)).ravel()
-    e_sub = energy[rows][:, rows]
+def _stretch(clock, residual, conductance, perimeter, mass):
+    """Log time of the walk between two sides, relative to the same mass in one uniform strip."""
+    return math.log1p(residual) - math.log(conductance) + clock - math.log(mass / 3.0) + 2.0 * math.log(perimeter)
+
+
+def _pair(w, energy, variation, left, right):
+    """Geometry of one adjacent pair: residual, conductance, perimeter, harmonic volume."""
+    rows, n = np.concatenate((left, right)), len(left)
+    volume = np.asarray(w[rows][:, rows].sum(axis=1)).ravel()
     area = variation[rows][:, rows]
-    cut = area[:n, n:].sum()
     va, vb = volume[:n].sum(), volume[n:].sum()
     mass = va * vb / (va + vb)
-    persist = 1.0 - float(w_sub[:n, n:].sum()) / mass
     current = volume.copy()
     current[:n] /= va
     current[n:] /= -vb
-    voltage, residual, scale = _voltage(e_sub, current, n)
-    ov_terms = background._overlap_terms(a, b, has_external)
-    log_support = background._eval_overlap(ov_terms, residual, persist)
-    perimeter = _interface(area, voltage, current, volume, mass, 1.0 + residual, cut)
-    # R = (1 + residual) / scale. Work in log units, even when the
-    # reciprocal of the boundary's conductance would be enormous.
-    log_time = math.log1p(residual) - math.log(scale) + log_clock
-    base = log_time + 2.0 * math.log(perimeter) - math.log(mass / 3.0)
-    return base, residual, ov_terms, log_support, persist
+    voltage, residual, conductance = _voltage(energy[rows][:, rows], current, n)
+    return residual, conductance, _interface(area, voltage, current, volume, mass, 1.0 + residual, area[:n, n:].sum()), mass
 
 
-def _frontier(links, volume):
-    """Yield the maximum-contact spanning forest in decreasing score order.
-
-    Ranking by cut² / (V_i + V_j) gives the squared contact current per
-    incident volume. Keep direct contacts unless a path of stronger ones
-    already joins their endpoints (Kruskal's algorithm).
-    """
+def _frontier(links, volume, inside=None):
+    """The maximum-contact spanning forest of some blocks in decreasing score order (Kruskal)."""
     parent = list(range(len(links)))
 
     def root(i):
         while i != parent[i]:
-            parent[i] = parent[parent[i]]
             i = parent[i]
         return i
 
-    edges = []
-    for i, row in enumerate(links):
-        for j, cut in row.items():
-            if i < j:
-                weight = cut / math.sqrt(volume[i] + volume[j])
-                edges.append((-weight, i, j))
+    edges = [
+        (-cut / math.sqrt(volume[i] + volume[j]), i, j)
+        for i, row in enumerate(links) for j, cut in row.items()
+        if i < j and (inside is None or (i in inside and j in inside))
+    ]
     for _, i, j in sorted(edges):
         a, b = root(i), root(j)
         if a != b:
@@ -1207,7 +1116,7 @@ def _frontier(links, volume):
 
 
 def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
-    """Merge the strongest unsupported contact, then update the quotient graph."""
+    """Merge the strongest contact without an interface until every contact shows one."""
     group = _groups(z)
     k = len(group)
     quotient = contract(w, z)
@@ -1220,48 +1129,70 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
         return z, 0, []  # no adjacent pair anywhere in the graph
     parts, background = _background(x, eigenvalues, z, owner, quotient, volume, w, state=state)
     log_clock = math.log(clock)
-    ext_arr = np.array([sum(row.values()) for row in links], dtype=np.float64)
-    generation = list(range(k))
-    node = list(range(k))
-    merges = []
-    base_cache = {}
-    comparisons = 0
+    generation, node, merges = list(range(k)), list(range(k)), []
+    tested, faces = {}, {}
+
+    def contact(i, j):
+        key = generation[i], generation[j]
+        if key not in tested:
+            geometry = _pair(w, energy, variation, group[i], group[j])
+            tested[key] = background.contact(parts[i], parts[j], _stretch(log_clock, *geometry), geometry[0])
+        return tested[key]
+
+    def closed(asked, home, overlap):
+        """Which of some blocks show an interface against all others in the same home."""
+        out = set()
+        for i in asked:
+            others = [j for j in range(k) if j != i and home[j] == home[i]]
+            if not others:
+                out.add(i)
+                continue
+            rest_members = frozenset(b for j in others for b in parts[j].members)
+            key = generation[i], rest_members
+            if key not in faces:
+                rest_sites = np.concatenate([group[j] for j in others])
+                faces[key] = _pair(w, energy, variation, group[i], rest_sites)
+            if _stretch(log_clock, *faces[key]) + overlap[i] < 0.0:
+                out.add(i)
+        return out
+
+    def shared():
+        """The contact that opens most once other blocks, as long as they are open themselves, conduct as well."""
+        inside = {i for i in range(k) if parts[i] is not None}
+        while True:
+            among = [{j: c for j, c in row.items() if j in inside} if i in inside else {} for i, row in enumerate(links)]
+            total = np.array([sum(row.values()) for row in among])
+            overlap, home, wide = np.full(k, -math.inf), np.full(k, -1), []
+            for i in inside:
+                home[i] = i
+            for t, (i, j) in enumerate(_frontier(links, volume, inside)):
+                home[home == home[j]] = home[i]
+                here = contact(i, j)
+                own = here.overlap()
+                overlap[i], overlap[j] = max(overlap[i], own), max(overlap[j], own)
+                margin = here.base + own + math.log(_dc_bypass(among, i, j, total))
+                if margin >= 0.0:
+                    wide.append((margin, -t, i, j))
+            if not wide:
+                return None
+            first = sorted({idx for _, _, a, b in wide for idx in (a, b)})
+            out = closed(first, home, overlap) or closed(sorted(inside - set(first)), home, overlap)
+            if not out:
+                margin, _, i, j = max(wide)
+                return i, j, margin
+            inside -= out
+
     while True:
         for i, j in _frontier(links, volume):
-            c_dir = links[i].get(j, 0.0)
-            ai = sum(val for t, val in links[i].items() if t != j)
-            aj = sum(val for t, val in links[j].items() if t != i)
-            has_ext = (ai > 0.0) or (aj > 0.0)
-            identity = (generation[i], generation[j], has_ext)
-            if identity not in base_cache:
-                comparisons += 1
-                base_cache[identity] = _merge_base(
-                    w, energy, variation, group[i], group[j], background, parts[i], parts[j], log_clock, has_ext
-                )
-            base, residual, ov_terms, log_support, persist = base_cache[identity]
-            if ai <= 0.0 or aj <= 0.0:
-                margin = base + log_support
-                if margin >= 0.0:
-                    break
-                continue
-            # Exact Rayleigh upper bound: short-circuiting all intermediate
-            # nodes with zero capacitance bounds kappa <= 1 + a_i*a_j/((a_i+a_j)*c_dir).
-            # Since _eval_overlap is monotone non-decreasing in residual, pairs
-            # below zero at kappa_max cannot merge and skip the Schur solve.
-            k_max = 1.0 + (ai * aj) / ((ai + aj) * c_dir)
-            if base + background._eval_overlap(ov_terms, k_max * residual, persist) + math.log(k_max) < 0.0:
-                continue
-            kappa = _dc_bypass(links, i, j, ext_arr)
-            if kappa > 1.0:
-                log_support = background._eval_overlap(ov_terms, kappa * residual, persist)
-            margin = base + log_support + math.log(kappa)
+            here = contact(i, j)
+            margin = here.base + here.overlap()
             if margin >= 0.0:
                 break
         else:
-            break
-
-        # Induced pair geometry depends only on the two blocks and frozen
-        # moments; only the quotient bypass factor kappa updates on merge.
+            found = shared()
+            if found is None:
+                break
+            i, j, margin = found
         merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
         node[i] = k + len(merges) - 1
         generation[i] = k + len(merges)
@@ -1270,19 +1201,17 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None):
         parts[i] = parts[i].join(parts[j])
         parts[j] = None
         volume[i] += volume[j]
-        links[i].pop(j)
-        del links[j][i]
+        links[i].pop(j, None)
+        links[j].pop(i, None)
         for t, weight in links[j].items():
             del links[t][j]
             links[i][t] = links[t][i] = links[i].get(t, 0.0) + weight
         links[j].clear()
-        ext_arr[i] = sum(links[i].values())
-        ext_arr[j] = 0.0
 
     result = np.empty_like(z)
     for label, rows in enumerate(r for r in group if r is not None):
         result[rows] = label
-    return result, comparisons, merges
+    return result, len(tested), merges
 
 
 def _edges(quotient):

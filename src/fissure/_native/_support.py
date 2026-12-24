@@ -44,6 +44,7 @@ class Rows:
         _native.call("fissure_extent", source.ref, low, high, finite)
         if not finite[0]:
             raise ValueError("X contains NaN or infinite values.")
+        self._varying = np.flatnonzero(low < high)
         origin = 0.5 * low + 0.5 * high
         unit = float(np.maximum(origin - low, high - origin).max()) or 1.0
         source.relocate(origin, unit, np.zeros(d))
@@ -63,16 +64,23 @@ class Rows:
 
     def span(self):
         """Squared singular values of all non-null directions, ascending."""
-        n, d = self.shape
+        n, source = len(self), self.source
+        if len(self._varying) < source.d:
+            # Constant columns carry nothing: the statistics leave them out.
+            source = source.restrict(self._varying)
+            self.measure = _native.Measure(source, self.order)
+        self.dimension = d = source.d
+        if not d:
+            return np.empty(0)
         room = min(n, d)
         values, axes = np.empty(room), np.empty(d * room)
-        rank = _native.count("fissure_span", self.source.ref, self.order, n, values, axes)
+        rank = _native.count("fissure_span", source.ref, self.order, n, values, axes)
         if rank < d:
-            # Go on in the coordinates that vary. Their table is kept when it is
+            # Go on in the directions that vary. Their table is kept when it is
             # small beside the rows themselves; otherwise rows are turned as read.
             self.dimension = rank
-            self.measure = _native.Measure(self.source, self.order, axes[: d * rank].reshape(d, rank).copy())
-            if 8 * n * rank <= max(_TILE, n * d * (2 if self.source.narrow else 4)):
+            self.measure = _native.Measure(source, self.order, axes[: d * rank].reshape(d, rank).copy())
+            if 8 * n * rank <= max(_TILE, n * self.shape[1] * (2 if source.narrow else 4)):
                 table = np.empty((n, rank))
                 self._call("fissure_read", table)
                 self.measure = _native.Measure(_native.Source(table))
@@ -141,29 +149,53 @@ class Rows:
                 self.matrix(block, blocks)
         return self._blocks(blocks)
 
+    def line(self, left, right, axis, along):
+        """The rows of two blocks along a direction, in which their scatter is ``along``.
+
+        First their best cut in two, where the variance within both parts is
+        least: rows below it (none when all are one point), squared distance of
+        the two means, variance of either part. Then, for each block, the sum of
+        the cubed deviations from its mean.
+        """
+        out = np.empty(6)
+        a, b = self._blocks((left, right))
+        room = sum(max(0.0, v) for v in along) + np.finfo(float).eps * self.dimension * (left.trace + right.trace)
+        self._call("fissure_line", byref(a), byref(b), axis, room, out)
+        return (int(out[0]), *out[1:4].tolist()), out[4:].tolist()
+
     def whitened(self, owner, labels, mean, metric):
         """Sums of the squared radius in a metric, and of its square, over every block."""
         second, fourth = np.empty(len(mean)), np.empty(len(mean))
         self._call("fissure_whitened", self.order, owner, labels, len(mean), mean, metric.handle, second, fourth)
         return second, fourth
 
-    def pooled(self, blocks):
-        """Sum of the scatter matrices of all blocks."""
+    def pooled(self, blocks, mean=None):
+        """Sum of the scatter matrices of some blocks, about their own means or a common one."""
         out = np.empty((self.dimension, self.dimension))
-        self._call("fissure_pooled", self._blocks(blocks), len(blocks), out)
+        self._call("fissure_pooled", self._blocks(blocks), len(blocks), mean, out)
         return out
 
-    def concentration(self, blocks, metric, second, fourth, need_var):
+    def concentration(self, blocks, metric, second, fourth, need_var=False):
         """Log radial excess of every block over a Gaussian one and, on request, its variance."""
-        ratio, variance = np.empty(len(blocks)), np.empty(len(blocks)) if need_var else None
+        ratio = np.empty(len(blocks))
+        variance = np.empty(len(blocks)) if need_var else None
         self._call("fissure_concentration", self._blocks(blocks), len(blocks), metric.handle, second, fourth, ratio, variance)
         return (ratio, variance) if need_var else ratio
+
+    def union_concentration(self, block, parts, metric, second, fourth):
+        """The log radial excess of a union of blocks, from their scatter matrices."""
+        ratio, table = np.empty(1), self._blocks([block])
+        if block.count >= self.dimension:
+            scatter = self.pooled(parts, block.mean)
+            table[0].dense = scatter.ctypes.data
+        self._call("fissure_concentration", table, 1, metric.handle, second, fourth, ratio, None)
+        return float(ratio[0])
 
 
 class Block:
     """Rows of the measure about their mean, with their third radial moment."""
 
-    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "axial")
+    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square")
 
     def __init__(self, source, rows, mean, trace, radial, members):
         self.source, self.rows, self.count, self.mean = source, rows, len(rows), mean
@@ -172,9 +204,7 @@ class Block:
         # A weighted contrast of these rows of the proposal table has exactly
         # the mean displacement of this block relative to another one.
         self.members = members
-        # Squared norm of the scatter matrix, and its form along the direction
-        # of the radial moment: measured when first needed.
-        self.square = self.axial = None
+        self.square = None  # squared norm of the scatter matrix, measured when first needed
 
     def forms(self, vectors):
         """Quadratic form of the scatter matrix for every vector."""
@@ -194,8 +224,7 @@ def quadrature(x):
     starts, source = x.starts, x.source
     atoms = n if starts is None else len(starts)
     owner = np.empty(n, INDEX_TYPE)
-    cap = CAPACITY
-    if atoms <= cap:
+    if atoms <= CAPACITY:
         if starts is None:
             owner[x.order] = np.arange(n, dtype=INDEX_TYPE)
             return source.select(x.order), owner, np.ones(n, np.int64), None
@@ -203,15 +232,15 @@ def quadrature(x):
         owner[x.order] = np.repeat(np.arange(atoms, dtype=INDEX_TYPE), mass)
         return source.select(x.order[starts]), owner, mass, None
     first = x.order if starts is None else x.order[starts]
-    chosen = np.empty(cap, np.int64)
-    _native.call("fissure_landmarks", source.ref, first, atoms, math.isqrt(cap), cap, chosen)
+    chosen = np.empty(CAPACITY, np.int64)
+    _native.call("fissure_landmarks", source.ref, first, atoms, math.isqrt(CAPACITY), CAPACITY, chosen)
     # Cells of one row stay where they are; the means of the others go to a table.
     # Matrices of other types or layouts are replaced by the table altogether.
     raw = source.raw
     whole = not (isinstance(raw, np.ndarray) and raw.dtype in (np.float32, np.float64) and raw.dtype.isnative and raw.flags.aligned)
-    table = np.empty((cap, d))
-    place, mass, spread = np.empty(cap, np.uint32), np.empty(cap, np.int64), np.empty(cap)
-    _native.call("fissure_quadrature", source.ref, x.order, starts, atoms, n, chosen, cap, whole, table, place, mass,
+    table = np.empty((CAPACITY, d))
+    place, mass, spread = np.empty(CAPACITY, np.uint32), np.empty(CAPACITY, np.int64), np.empty(CAPACITY)
+    _native.call("fissure_quadrature", source.ref, x.order, starts, atoms, n, chosen, CAPACITY, whole, table, place, mass,
                  spread, owner)
     if whole:
         place, raw = place - np.uint32(_native.OWN), table

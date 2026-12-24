@@ -327,7 +327,7 @@ These identities give the traces, score and covariance memory without inverting 
 
 </details>
 
-Under an isotropic displacement with covariance $vI$, $\mathbb E[y^TLy]=\mathrm{tr}A$. In the Gaussian model with covariance $vI+C$, the information for a fractional change in $v$ is $I_v=\mathrm{tr}(A^2)/2$. Use a nonnegative excess $x=\max(0,y^TLy/\mathrm{tr}A-1)$. Compare one variance contrast of size $1+x$ with $a+b$ residual units at scale one. A common fit uses $1+x/(a+b+1)$; separate scales use one and $1+x$. The difference in the profiled Gaussian log likelihoods, weighted by the spherical share, is
+Under an isotropic displacement with covariance $vI$, $\mathbb E[y^TLy]=\mathrm{tr}A$. Let $\mathrm{lack}=\max(0, 1 - (\hat\Delta^T(S_A+S_B)\hat\Delta + 2s_0/d)/((a+b)v))$ be the directional variance deficit along the unit chord $\hat\Delta$. In the Gaussian model with covariance $vI+C$, the information for a fractional change in $v$ is $I_v=\mathrm{tr}(A^2)/2$. Use the nonnegative excess $x=\max(0,(y^TLy - (a+b)\,\mathrm{lack})/\mathrm{tr}A-1)$. Compare one variance contrast of size $1+x$ with $a+b$ residual units at scale one. A common fit uses $1+x/(a+b+1)$; separate scales use one and $1+x$. The difference in the profiled Gaussian log likelihoods, weighted by the spherical share, is
 
 $$
 E=\alpha I_v\left[(a+b+1)\log\left(1+\frac{x}{a+b+1}\right)-\log(1+x)\right].
@@ -337,20 +337,11 @@ The degrees of freedom here are an information approximation. To distinguish a p
 
 ### How much of a scale change is visible?
 
-Form a centered field $f_i=\sqrt{n_i}(\log u_i-\overline{\log u})$, where $u_i=(\mathrm{tr} S_i+s_0)/n_i$ and the average uses counts. A single Gaussian outer product has expected squared Frobenius error $(\mathrm{tr}S)^2+\mathrm{tr}(S^2)$ relative to the true covariance. Dividing by $\mathrm{tr}(S^2)$ gives $1+r$. A scalar log-scale estimate has approximate variance $2/r$ per residual. Model one covariance contrast and the remaining $K-2$ scalar contrasts with that total error.
-
-For a symmetric change $H$, the fraction of information visible through $A$ is $\mathrm{tr}(AHAH)/\mathrm{tr}(H^2)$. In the eigenbasis of $A$, averaging this over diagonal directions and symmetric off-diagonal pairs gives $[(\mathrm{tr}A)^2+\mathrm{tr}(A^2)]/[d(d+1)]$. Consequently the model's missing fraction is
+Form a centered field $f_i=\sqrt{n_i}(\log u_i-\overline{\log u})$, where $u_i=(\mathrm{tr} S_i+s_0)/n_i$ and the average uses counts. A single Gaussian outer product has expected squared Frobenius error $(\mathrm{tr}S)^2+\mathrm{tr}(S^2)$ relative to the true covariance; dividing by $\mathrm{tr}(S^2)$ gives $1+r$. In v0.14.0 the missing fraction omits the earlier $2(K-2)/r$ term and visible-fraction factor $[(\mathrm{tr}A)^2+\mathrm{tr}(A^2)]/[d(d+1)]$, and displacement evidence divides by contrast mass $m$ alone (omitting the earlier $1+U_{\ast}$ factor):
 
 $$
-m_0=1-
-\frac{(c^Tf)^2}{\Vert f\Vert^2+1+r+2(K-2)/r}
-\frac{(\mathrm{tr}A)^2+\mathrm{tr}(A^2)}{d(d+1)}.
-$$
-
-Update both the extra uncertainty and the unexplained rate with this same fraction:
-
-$$
-U_{\ast}=m_0 U,\qquad \xi=\frac{\log(1+\exp(E-H))}{m(1+U_{\ast})}.
+m_0=1-\frac{(c^Tf)^2}{\Vert f\Vert^2+1+r},\qquad
+U_{\ast}=m_0 U,\qquad \xi=\frac{\log(1+\exp(E-H))}{m}.
 $$
 
 The logarithm adds the unit reference to the alternative before taking the log. The division by $m$ is per unit of contrast mass. Both forces vary continuously with the profile evidence for a fixed candidate pair.
@@ -376,11 +367,11 @@ This also works when $p=q$. Equal scales cost zero. Repeating both samples makes
 
 The part of a displacement predicted by other directions has operator $H=I-A$. Evaluate the energy-memory persistence using the current merged pair's own normalized scatter $S_{\mathrm{pair}}=W/\mathrm{tr}W$ and participation rank $r_{\mathrm{pair}}=(\mathrm{tr}W)^2/\mathrm{tr}(W^2)$ (rather than the stale pre-merge initial proposal scatter). For two standard normal vectors with cross-covariance $H$, the covariance of their quadratic energies with shapes $S_{\mathrm{pair}},T$ is $2\mathrm{tr}(S_{\mathrm{pair}}HTH)$. Each energy for a rotation of $S_{\mathrm{pair}}$ has variance $2/r_{\mathrm{pair}}$. Uniformly rotating the second shape gives mean $I/d$. This supplies an orientation-free reference for how long the local direction stays informative.
 
-Let $h$ be an isotropic Gaussian perturbation with per-coordinate variance $s_0/[r\mathrm{tr}(A^2)]$, so $\mathbb E\Vert Ah\Vert^2=s_0/r$. The linear score $h^TLy$ has variance $\phi=s_0\Vert Ly\Vert^2/[r\mathrm{tr}(A^2)]$. Its characteristic function gives $\exp(-\phi/2)$ for a crossing. A return has two crossings. Projecting energy memory onto a scalar first-order Markov process gives
+Let $h$ be an isotropic Gaussian perturbation with per-coordinate variance $s_0/[r\mathrm{tr}(A^2)]$, so $\mathbb E\Vert Ah\Vert^2=s_0/r$. The linear score $h^TLy$ has variance $\phi=s_0\Vert Ly\Vert^2/[r\mathrm{tr}(A^2)]$. Its characteristic function gives $\exp(-\phi/2)$ for a crossing. A return has two crossings. Projecting energy memory onto a scalar first-order Markov process, v0.14.0 uses $L(S_{\mathrm{pair}})$ directly without dividing by the orientation-free reference $L(I/d)$:
 
 $$
-\rho(T)=e^{-\phi}r_{\mathrm{pair}}\mathrm{tr}(S_{\mathrm{pair}}HTH),\qquad
-L(T)=\frac{1+\rho(T)}{1-\rho(T)},\qquad F=\frac{L(S_{\mathrm{pair}})}{L(I/d)}.
+\rho(S_{\mathrm{pair}})=e^{-\phi}\frac{\mathrm{tr}(S_{\mathrm{pair}}HS_{\mathrm{pair}}H)}{\mathrm{tr}(S_{\mathrm{pair}}^2)},\qquad
+F=L(S_{\mathrm{pair}})=\frac{1+\rho(S_{\mathrm{pair}})}{1-\rho(S_{\mathrm{pair}})}.
 $$
 
 The middle expression sums the two-sided geometric autocorrelation. This is a model for persistence, not an assertion that the full graph has only one decay time. Near unit memory, the implementation computes the lost fraction with complementary traces and nonnegative residuals.
@@ -508,3 +499,13 @@ Its assigned F1 is no larger. Even reaching 0.75 can therefore reverse for neste
 2. **Zero-hash comonotone tie-shell operator (`_knn.py:tie_shells`, `_scope.py:resolution_shell`, `_graph.py:_shared_shell_union`):** Replaces the SplitMix64 tie hash completely (deleting all hash constants) with exact comonotone tie-shell coupling over Wilkinson-indistinguishable boundary shells:
    $$W_{ij} = p_{ij} K_{ij} + p_{ji} K_{ji} + \min(p_{ij}, p_{ji})\max(D_{ij}, D_{ji}) + (p_{ij} - p_{ji})_+ D_{ij} + (p_{ji} - p_{ij})_+ D_{ji}.$$
    Restores strict zero-RNG/zero-hash determinism ($0\%$ seed sensitivity on tied panels), restores $0/72$ single-category one-hot nulls, achieves $96/96$ column-permutation $K$ invariance on tied mixtures, and reduces algebraically to exact `v0.11.0` on all continuous inputs.
+
+### v0.14.0 unified merge law and exact solvers
+
+Version 0.14.0 retires the empirical scale-discount rate $`2.0`$ from `_adjusted_scale_distance`, deletes the prior two-state persistence conditioning term, and keeps both localized per-module background origin and Haar-variance radial noise shrinkage. Five changes define the release:
+
+1. **Exact unimodal bound (`_one_mode`) and spread distance (`_spread_distance`).** Along the unit chord between two candidate means, the best two-way cut separates the halves with variance at least $`r^2 / 3`$ on the lighter side (Khintchine's bound for unimodal densities) and $`r^2 \rho (1 + 3s)/(3(1+s)^3)`$ on the heavier side, where $`\rho \le 1`$ is the mass ratio and $`s = \sqrt{1 - \rho}`$. Any split attainable by a single unimodal density receives unit affinity (`1.0`); only excess separation beyond that bound charges the merge test, replacing the prior heuristic rate $`2.0`$.
+2. **Directional variance-deficit (`lack`) and home-face diffusion bypass.** In the innovation energy, the directional variance-deficit term `lack = max(0, 1 - (along + iso)/(n v))` removes false energy along under-dispersed discrete directions, cutting sparse `k-of-n` false splits from 92/432 to 35/432. Exact block-vs-home diffusion interfaces (`layout.pairs` on each open connected home) recover finer real-atlas structure (`davie2018_drosophila_57k` +9.3 pp ARI, `Fashion-MNIST` +2.0 pp ARI, `packer2019` named-cell ARI 0.568 → 0.752), while localized background origin and Haar-variance noise shrinkage preserve `40/40` rare `20/10k` detection and `3/3` `duo_koh` bridges at `1.000`.
+3. **Zero-magic-constant CG floor and rank-deficient eigensolver.** In the resistance solver (`csrc/pair.hpp`, `src/fissure/_stats.py`), the stopping level $`\varepsilon \max(\|r\|_2^2, \varepsilon (\|D^{-1/2} c\|_2^2 + \|D^{-1/2} b\|_2^2))`$ tracks the floating-point rounding floor of the right-hand difference, eliminating cancellation failures on touching single-site proposals at 100M rows. For wide rank-deficient matrices, `csrc/spectrum.hpp` uses blocked streaming QR with exact zero-column pruning and a scale-normalized implicit QL off-diagonal test $`|e_q| \le \varepsilon \max(\|T\|, |d_q| + |d_{q+1}|)`$ so singular repeated-row inputs converge without stalling.
+4. **Simplified missing-information, displacement-evidence, and energy-memory terms.** Missing information uses $`m_0 = 1 - (c^T f)^2 / (\|f\|^2 + 1 + r)`$ (dropping $`2(K-2)/r`$ and the visible-fraction multiplier $`[(\mathrm{tr}A)^2+\mathrm{tr}(A^2)]/[d(d+1)]`$), displacement evidence uses $`\xi = \log(1 + \exp(E - H)) / m`$ (dropping the $`1 + U_{\ast}`$ denominator), and energy memory uses $`F = L(S_{\mathrm{pair}})`$ directly (dropping the $`L(I/d)`$ ratio).
+5. **Dense-matrix formula verification.** `tests/test_contrast.py::test_v0140_contact_matches_explicit_dense_matrices` checks innovation, missing information, and memory directly against explicit dense matrix inverses (`< 1e-10` relative error).

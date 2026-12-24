@@ -7,12 +7,10 @@ import warnings
 from typing import Any, Optional
 
 import numpy as np
-from scipy import sparse
-from scipy.stats import rankdata
 
-from . import Fissure
-from . import _BACKEND
-if _BACKEND == 'native':
+from . import _BACKEND, Fissure
+
+if _BACKEND == "native":
     from ._native._device import resolve_device
 else:
     from ._knn import resolve_device
@@ -67,7 +65,7 @@ def _row_sums_if_integer_counts(mat):
     backed on-disk HDF5/Zarr datasets so large or backed AnnData files incur
     negligible memory overhead.
     """
-    if sparse.issparse(mat):
+    if hasattr(mat, "nnz") and hasattr(mat, "tocsr"):
         if mat.nnz == 0:
             return None, False
         data = mat.data
@@ -192,6 +190,12 @@ def _extract_library_sizes(adata):
     return None, None, bad_counts_layer, saw_backed
 
 
+def _average_ranks(values):
+    """Ranks from one; equal values share their mean rank."""
+    _, place, counts = np.unique(values, return_inverse=True, return_counts=True)
+    return (np.cumsum(counts) - 0.5 * (counts - 1))[place]
+
+
 def _depth_association(model: Fissure, lib: np.ndarray, source: str) -> dict:
     """Measure continuous Spearman association between sequencing depth and every split."""
     log_lib = np.log1p(np.maximum(lib, 0.0))
@@ -232,7 +236,7 @@ def _depth_association(model: Fissure, lib: np.ndarray, source: str) -> dict:
         if np.allclose(vals, vals[0]):
             split_r[step] = 0.0
             continue
-        ranks = rankdata(vals)
+        ranks = _average_ranks(vals)
         side = np.empty(len(both), dtype=np.float64)
         side[:len(li)] = 0.0
         side[len(li):] = 1.0

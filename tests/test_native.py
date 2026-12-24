@@ -239,3 +239,151 @@ def test_wide_lowrank_and_duplicated_gene_peel_matches_python():
     assert len(e_nat32) == len(e_py32)
     assert np.allclose(e_nat32, e_py32, rtol=1e-4, atol=1e-9)
     assert np.array_equal(Fissure(device="cpu").fit(X32).labels_, PyFissure(device="cpu").fit(X32).labels_)
+
+
+def test_v0140_implicit_ql_singular_no_hang():
+    """Rank-deficient repeated-row n <= d matrices must finish quickly with exact NumPy SVD rank."""
+    from fissure._native._support import Rows as NatRows
+
+    for seed in range(20):
+        rng = np.random.default_rng(91000 + seed)
+        n, d, nu = 80, 120, 20
+        B = (rng.random((nu, d)) < 0.2).astype(np.float64)
+        X = B[rng.integers(0, nu, n)]
+        r_nat = len(NatRows(X, None, False).span())
+        Xc = X - X.mean(axis=0, keepdims=True)
+        sv = np.linalg.svd(Xc, compute_uv=False)
+        r_svd = int(np.sum(sv > np.finfo(float).eps * min(n, d) * sv[0])) if sv[0] > 0 else 0
+        assert r_nat == r_svd
+
+
+def test_v0140_law_v_native_matches_python_twin():
+    """Native C++20 Law V engine must match pure-Python fallback twin in labels and linkage."""
+    pytest.importorskip("numba")
+    from fissure._core import Fissure as PyFissure
+
+    # Cone pair + 4-group Gaussian + discrete lattice
+    g = np.random.default_rng(22103)
+    a = g.normal(0.0, 1.0, 400)
+    b = g.normal(10.0, 1.0, 400)
+    s = np.maximum(0.2, 1.0 + 0.3 * (a + 3.0))[:, None]
+    t = np.maximum(0.2, 1.0 + 0.3 * (b + 3.0))[:, None]
+    X_cone = np.vstack([
+        np.column_stack((a, g.standard_normal((400, 15)) * s)),
+        np.column_stack((b, g.standard_normal((400, 15)) * t)),
+    ]).astype(np.float32)
+
+    rng = np.random.default_rng(42)
+    X_grp = np.vstack([rng.standard_normal((150, 12)) + i * 5.0 for i in range(4)]).astype(np.float32)
+
+    for X in (X_cone, X_grp):
+        mn = Fissure(device="cpu").fit(X)
+        mp = PyFissure(device="cpu").fit(X)
+        assert np.array_equal(mn.labels_, mp.labels_)
+        assert np.allclose(mn.linkage_, mp.linkage_, atol=1e-6, rtol=1e-6)
+
+
+def test_two_single_sites_have_only_the_resistance_of_their_contact():
+    """Two single-site proposals whose RHS cancels (1 - 1 = 0) must not hit curvature error."""
+    from scipy import sparse
+    from fissure._native import _native
+
+    class _Graph:
+        def __init__(self, dense, state):
+            table = sparse.csr_matrix(dense)
+            self.n, self.v = len(dense), state
+            self.ptr = table.indptr.astype(np.int64)
+            self.col = table.indices.astype(np.uint16)
+            self.w = table.data
+
+    r = np.random.default_rng(11)
+    for _ in range(500):
+        contact, v = r.uniform(0.1, 1e4), r.uniform(0.4, 2.6, 3)
+        w = np.array([[0.0, contact, 0.0], [contact, 0.0, 1e-3], [0.0, 1e-3, 0.0]])
+        layout = _native.Arrangement(_Graph(w, v), np.arange(3, dtype=np.int32))
+        heat = contact / (0.5 * (v[0] + v[1]))
+        residual, conductance, _, mass = layout.pairs([([0], [1])])[0]
+        np.testing.assert_allclose((conductance, mass), (heat, 0.5 * contact), rtol=1e-14)
+        assert abs(residual) < 1e-14
+        assert abs(layout.mouths([[0]], np.array([True, True, False]))[0][0]) < 1e-14
+
+
+def test_eigenvalues_of_repeated_rows_are_found():
+    """21-row repeated-row matrix that hung v0.13.0 implicit_ql must converge with exact eigenvalues."""
+    from fissure._native import _native
+
+    kind = [2, 0, 0, 2, 2, 0, 0, 1, 0, 1, 0, 2, 0, 2, 0, 0, 1, 0, 1, 2, 2]
+    x = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]])[kind]
+    values, vectors = _native.eigh(x @ x.T)
+    np.testing.assert_allclose(values, np.linalg.eigvalsh(x @ x.T), atol=1e-13)
+    np.testing.assert_allclose((vectors * values) @ vectors.T, x @ x.T, atol=1e-13)
+
+
+def test_v0140_compilerless_pure_python_import(tmp_path):
+    """Importing fissure without any compiled shared library must cleanly fall back to Python."""
+    pytest.importorskip("numba")
+    import os
+    import pathlib
+    import shutil
+    import subprocess
+    import sys
+    import fissure
+
+    pkg_src = pathlib.Path(fissure.__file__).resolve().parent
+    pkg_dst = tmp_path / "fissure"
+    shutil.copytree(
+        pkg_src,
+        pkg_dst,
+        ignore=shutil.ignore_patterns("*.so", "*.dylib", "*.pyd", "*.dll", "__pycache__"),
+    )
+    env = dict(os.environ, PYTHONPATH=str(tmp_path))
+    env.pop("FISSURE_BACKEND", None)
+    out = subprocess.check_output(
+        [sys.executable, "-c", "import fissure; print(fissure._BACKEND, fissure.__version__)"],
+        env=env,
+        text=True,
+    ).strip()
+    assert out.startswith("python ")
+
+
+def test_v0140_macos_dylib_ext_loader(monkeypatch, tmp_path):
+    """_load() must actually open .dylib on Darwin (not hardcoded .so)."""
+    import ctypes
+    import os
+    import shutil
+    from fissure._native import _native
+
+    src_so = next(p for p in _native._HERE.glob("libfissure*"))
+    dylib_copy = tmp_path / "libfissure.dylib"
+    shutil.copy2(src_so, dylib_copy)
+
+    monkeypatch.delenv("FISSURE_LIBRARY", raising=False)
+    monkeypatch.setattr(_native, "_HERE", tmp_path)
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "uname", lambda: type("U", (), {"sysname": "Darwin"})())
+    assert _native._ext() == ".dylib"
+    lib = _native._load()
+    assert isinstance(lib, ctypes.CDLL)
+    assert lib._name.endswith("libfissure.dylib")
+
+    monkeypatch.setattr(os, "uname", lambda: type("U", (), {"sysname": "Linux"})())
+    assert _native._ext() == ".so"
+    monkeypatch.setattr(os, "name", "nt")
+    assert _native._ext() == ".dll"
+
+def test_v0140_one_mode_bound_resolves_cones():
+    """Khintchine one-mode bound resolves exponential cones that v0.13.0 collapsed."""
+    hits = 0
+    for sd in range(22100, 22120):
+        g = np.random.default_rng(sd)
+        a = g.normal(0.0, 1.0, 500)
+        b = g.normal(10.0, 1.0, 500)
+        s0 = np.maximum(0.2, 1.0 + 0.3 * (a + 3.0))[:, None]
+        t0 = np.maximum(0.2, 1.0 + 0.3 * (b + 3.0))[:, None]
+        Xc = np.vstack([
+            np.column_stack((a, g.standard_normal((500, 19)) * s0)),
+            np.column_stack((b, g.standard_normal((500, 19)) * t0)),
+        ]).astype(np.float32)
+        if Fissure(device="cpu").fit(Xc).n_clusters_ >= 2:
+            hits += 1
+    assert hits >= 14, f"Expected >= 14/20 cones resolved, got {hits}/20"

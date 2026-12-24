@@ -400,15 +400,17 @@ inline int threads_for(i64 work, i64 per_thread, int threads) {
   return static_cast<int>(std::max<i64>(1, std::min<i64>(threads, work / std::max<i64>(1, per_thread))));
 }
 
-// f(task, slot, team) for every task, the largest first. A task is worth one
-// thread per `grain` of work. Tasks worth several go side by side as long as
-// their teams fit; the others follow, one thread each.
+// f(task, slot, team) for every task, the largest first. A task gets threads in
+// proportion to its part of all the work, at most one per `grain` of its own.
+// Tasks with several go side by side as long as their teams fit; the others
+// follow, one thread each.
 template <class F>
 void deal(const std::vector<i64>& work, i64 grain, int threads, F&& f) {
   std::vector<i64> order(work.size());
   std::iota(order.begin(), order.end(), i64{0});
   std::stable_sort(order.begin(), order.end(), [&](i64 a, i64 b) { return work[static_cast<std::size_t>(a)] > work[static_cast<std::size_t>(b)]; });
-  auto team = [&](std::size_t t) { return threads_for(work[static_cast<std::size_t>(order[t])], grain, threads); };
+  const i64 fair = std::max(grain, std::accumulate(work.begin(), work.end(), i64{0}) / std::max(1, threads));
+  auto team = [&](std::size_t t) { return threads_for(work[static_cast<std::size_t>(order[t])], fair, threads); };
   std::size_t wide = 0, lanes = 0;
   for (int used = 0; wide < order.size() && team(wide) > 1; ++wide) {
     used += team(wide);

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.14.0] - 2026-12-24
+
+### Added
+- Exact Khintchine unimodal spread bound (`_one_mode` + `_spread_distance`), directional variance-deficit energy (`lack`), and home-face diffusion bypass (`layout.pairs`), retiring empirical rate `2.0` and two-state persistence conditioning while preserving localized background origin and Haar-variance noise shrinkage.
+- Simplified three merge-law terms (matching `METHOD.md` and dense-matrix tests): missing information drops `2(K-2)/r` and the visible-fraction multiplier, displacement evidence divides by contrast mass `m` alone (dropping `1 + U`), and energy memory uses `L(S)` directly (dropping the `L(I/d)` ratio).
+- Scale-invariant CG rounding floor (`kEps * max(rr, kEps * size)`) in `csrc/pair.hpp` and `src/fissure/_stats.py`, enabling 100M × 50 (40 classes) clustering on one 24 GB L4 GPU (40/40 classes, ARI 1.000, 0.16 GB VRAM above context).
+- Blocked streaming QR and scale-normalized implicit QL convergence test in `csrc/spectrum.hpp`, cutting wide rank-deficient CPU wall time 1.8–4.5× over `v0.13.0`.
+- Lazy SciPy import in `fissure.tl`, cutting host RSS 1.1–1.9× across CPU and GPU benchmarks.
+
+### Fixed
+- Restored platform-aware native library extension loading (`_ext()` -> `.dylib` on macOS, `.dll` on Windows, `.so` on Linux) in `src/fissure/_native/_native.py` with an end-to-end `_load()` `.dylib` test.
+- Fixed compiler-less pure-Python fallback import in `src/fissure/tl.py`.
+
+### Verified Accuracy, Null & Constant Notes
+- `Open17`: mean ARI 0.7492 → 0.7536, NMI 0.7928 → 0.7940, macro-F1 0.7678 → 0.7691, rare F1 0.4230 → 0.4268; `README9` mean ARI 0.5289 → 0.5334 (8/9 improve or match; pancreas −0.0002); `packer2019` named-cell ARI 0.5683 → 0.7523; external 10 atlases 0.4906 → 0.5104; Hydra online test ARI 0.4791 → 0.5776 (OOD AUROC 0.9635 unchanged); 1,000 cones 547 → 771; `k-of-n` 92 → 35 of 432 (via `lack`); 40/40 rare 20-in-10k (0.9753 rare F1) and 3/3 `duo_koh` bridges at 1.000 preserved.
+- Disclosed trades: `zeisel2015_cortex` ARI 0.728 → 0.710 (K=13 → 14), `packer2019` all-cell ARI 0.345 → 0.330 (named rises 0.568 → 0.752), unscaled Scanpy-HVG CD14 Poisson 0 → 2/30 and 0 → 1/30 on two 30-seed suites (scaled 0/30), `multi_onehot_144` 42 → 74, `unseen_oof_27` 2 → 3, high-K atlas wall time (`packer2019` 4.9 → 9.1 s CPU / 9.3 → 24.6 s L4 / 6.0 → 15.6 s H100, `heart` 1.8 → 3.0 s CPU / 3.8 → 7.7 s L4, `human_lung` 2.3 → 3.5 s L4, `gastrulation_full` 3.0 → 7.8 s CPU, `davie` 3.8 → 7.1 s CPU), and human heart 99%-subsample median ARI 0.2445 → 0.1641 (0 collapses).
+- Open sensitive constants: empirical rate `2.0` retired; 6 dimensionless factors remain sensitive under 0.5×/2× sweeps (both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, and noise `0.5`).
+
 ## [0.13.0] - 2026-12-23
 
 ### Added

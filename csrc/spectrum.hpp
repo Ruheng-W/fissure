@@ -72,14 +72,19 @@ inline void tridiagonal(double* a, i64 m, double* diag, double* off, double* hal
 
 // Implicit QL on a tridiagonal matrix with diagonal d and off-diagonal e.
 // rotate(i, c, s) sees every plane rotation of rows i and i + 1 in turn.
+// An entry of e that is lost in the rounding of the whole matrix is zero:
+// between two directions without any variation it would never fall below its
+// neighbours on the diagonal.
 template <class Rotate>
 void implicit_ql(double* d, double* e, i64 m, Rotate&& rotate) {
   if (m) e[m - 1] = 0.0;
+  double size = 0.0;
+  for (i64 q = 0; q < m; ++q) size = std::max({size, std::fabs(d[q]), std::fabs(e[q])});
   for (i64 l = 0; l < m; ++l) {
     for (;;) {
       i64 q = l;
       for (; q + 1 < m; ++q) {
-        if (std::fabs(e[q]) <= kEps * (std::fabs(d[q]) + std::fabs(d[q + 1]))) break;
+        if (std::fabs(e[q]) <= kEps * std::max(size, std::fabs(d[q]) + std::fabs(d[q + 1]))) break;
       }
       if (q == l) break;
       double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
@@ -258,499 +263,108 @@ inline i64 thin_svd(const double* t, i64 m, i64 n, double* u, double* s, double*
 
 namespace detail {
 
-// Upper factor R (w x w) of the rows seen so far, one batch after another.
-class Triangle {
- public:
-  explicit Triangle(i64 w) : w_(w), r_(w * w) {}
-  void add(const double* rows, i64 m, int threads = 1) {
-    if (m <= 0) return;
-    const i64 n = has_r_ ? w_ + m : m;
-    Buffer<double> c(w_ * n);
-    parallel_for(w_, 8, threads, [&](i64 lo, i64 hi, int) {
-      for (i64 j = lo; j < hi; ++j) {
-        double* col = c.data() + j * n;
-        if (has_r_) {
-          for (i64 i = 0; i <= j; ++i) col[i] = r_[i * w_ + j];
-          for (i64 i = j + 1; i < w_; ++i) col[i] = 0.0;
-          for (i64 i = 0; i < m; ++i) col[w_ + i] = rows[i * w_ + j];
-        } else {
-          for (i64 i = 0; i < m; ++i) col[i] = rows[i * w_ + j];
+// Upper triangular R (d x d) with R'R = X'X for n rows X supplied by
+// load(begin, end, out), found without squaring a number. A batch of rows is
+// folded into R by reflections that move row j of R and the batch alone.
+template <class Load>
+void triangle(i64 n, i64 d, Load&& load, double* r, int threads) {
+  constexpr i64 kPanel = 32;
+  const i64 batch = std::min(n, tile_rows(d));
+  Buffer<double> rows(batch * d), x(batch * d);  // x: the batch, column after column
+  std::fill_n(r, d * d, 0.0);
+  for (i64 i0 = 0; i0 < n; i0 += batch) {
+    const i64 m = std::min(batch, n - i0);
+    parallel_for(m, std::max<i64>(1, 65536 / d), threads, [&](i64 a, i64 b, int) { load(i0 + a, i0 + b, rows.data() + a * d); });
+    transpose(rows.data(), m, d, x.data(), threads);
+    for (i64 j0 = 0; j0 < d; j0 += kPanel) {
+      const i64 p = std::min(kPanel, d - j0), after = j0 + p;
+      double* v = x.data() + j0 * m;  // reflector c is one in row j0 + c of R, v[c] in the batch
+      double t[kPanel][kPanel] = {};  // I - V T V' does all p of them at once
+      for (i64 c = 0; c < p; ++c) {
+        double *own = v + c * m, *top = r + (j0 + c) * d + j0;
+        const double alpha = top[c], tail = squared_norm(own, m);
+        if (!(tail > 0.0)) continue;
+        const double beta = alpha > 0.0 ? -std::sqrt(alpha * alpha + tail) : std::sqrt(alpha * alpha + tail);
+        for (i64 i = 0; i < m; ++i) own[i] /= alpha - beta;
+        top[c] = beta;
+        t[c][c] = (beta - alpha) / beta;
+        for (i64 e = c + 1; e < p; ++e) {
+          const double w = t[c][c] * (top[e] + dot(own, v + e * m, m));
+          top[e] -= w;
+          for (i64 i = 0; i < m; ++i) v[e * m + i] -= w * own[i];
+        }
+        double along[kPanel];
+        for (i64 a = 0; a < c; ++a) along[a] = dot(v + a * m, own, m);
+        for (i64 a = 0; a < c; ++a) {
+          for (i64 b = a; b < c; ++b) t[a][c] -= t[c][c] * t[a][b] * along[b];
         }
       }
-    });
-    constexpr i64 kPanel = 32;
-    for (i64 j0 = 0; j0 < w_; j0 += kPanel) {
-      const i64 p = std::min(kPanel, w_ - j0);
-      const i64 len = n - j0;
-      if (len <= 0) {
-        for (i64 j = j0; j < w_; ++j) std::fill_n(r_.data() + j * w_, w_, 0.0);
-        break;
-      }
-      Buffer<double> Y(p * len);
-      std::vector<double> tau(static_cast<std::size_t>(p), 0.0);
-      std::vector<double> T(static_cast<std::size_t>(p * p), 0.0);
-      i64 actual_p = 0;
-      for (i64 k = 0; k < p; ++k) {
-        const i64 j = j0 + k;
-        if (j >= n) break;
-        ++actual_p;
-        double* v = c.data() + j * n + j0;
-        const double alpha = v[k];
-        const double rest = (k + 1 < len) ? squared_norm(v + k + 1, len - k - 1) : 0.0;
-        double* yk = Y.data() + k * len;
-        if (rest > 0.0) {
-          const double beta = alpha > 0.0 ? -std::sqrt(alpha * alpha + rest) : std::sqrt(alpha * alpha + rest);
-          const double lead = alpha - beta;
-          yk[k] = 1.0;
-          for (i64 i = k + 1; i < len; ++i) yk[i] = v[i] / lead;
-          tau[static_cast<std::size_t>(k)] = (beta - alpha) / beta;
-          v[k] = beta;
-          for (i64 q = k + 1; q < p; ++q) {
-            double* u = c.data() + (j0 + q) * n + j0;
-            const double along = tau[static_cast<std::size_t>(k)] * dot(yk + k, u + k, len - k);
-            for (i64 i = k; i < len; ++i) u[i] -= along * yk[i];
-          }
-          // Build compact upper-triangular WY factor T (col k).
-          const double tk = tau[static_cast<std::size_t>(k)];
-          T[static_cast<std::size_t>(k * p + k)] = tk;
-          if (k > 0) {
-            double proj[kPanel];
-            for (i64 r = 0; r < k; ++r) proj[r] = dot(Y.data() + r * len + k, yk + k, len - k);
-            for (i64 r = 0; r < k; ++r) {
-              double s = 0.0;
-              for (i64 q = r; q < k; ++q) s += T[static_cast<std::size_t>(r * p + q)] * proj[q];
-              T[static_cast<std::size_t>(r * p + k)] = -tk * s;
-            }
+      parallel_for(d - after, 8, threads_for((d - after) * p * m, i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
+        for (i64 j = after + lo; j < after + hi; ++j) {
+          double seen[kPanel], *y = x.data() + j * m;
+          for (i64 c = 0; c < p; ++c) seen[c] = r[(j0 + c) * d + j] + dot(v + c * m, y, m);
+          for (i64 c = 0; c < p; ++c) {
+            double w = 0.0;
+            for (i64 a = 0; a <= c; ++a) w += t[a][c] * seen[a];
+            r[(j0 + c) * d + j] -= w;
+            for (i64 i = 0; i < m; ++i) y[i] -= w * v[c * m + i];
           }
         }
-      }
-      const i64 trail = w_ - (j0 + p);
-      if (trail > 0 && actual_p > 0) {
-        parallel_for(trail, 8, threads_for(trail * len * actual_p, i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
-          double g[kPanel], wv[kPanel];
-          for (i64 q = lo; q < hi; ++q) {
-            double* u = c.data() + (j0 + p + q) * n + j0;
-            for (i64 r = 0; r < actual_p; ++r) g[r] = dot(Y.data() + r * len + r, u + r, len - r);
-            for (i64 r = 0; r < actual_p; ++r) {
-              double s = 0.0;
-              for (i64 col = 0; col <= r; ++col) s += T[static_cast<std::size_t>(col * p + r)] * g[col];
-              wv[r] = s;
-            }
-            for (i64 r = 0; r < actual_p; ++r) {
-              const double wr = wv[r];
-              if (wr == 0.0) continue;
-              const double* yr = Y.data() + r * len;
-              for (i64 i = r; i < len; ++i) u[i] -= wr * yr[i];
-            }
-          }
-        });
-      }
-      for (i64 k = 0; k < p; ++k) {
-        const i64 row = j0 + k;
-        double* dst = r_.data() + row * w_;
-        std::fill_n(dst, row, 0.0);
-        if (row < n) {
-          for (i64 col = row; col < w_; ++col) dst[col] = c[col * n + row];
-        } else {
-          std::fill_n(dst + row, w_ - row, 0.0);
-        }
-      }
-    }
-    has_r_ = true;
-  }
-  const double* data() const { return r_.data(); }
-
- private:
-  i64 w_;
-  bool has_r_ = false;
-  Buffer<double> r_;
-};
-
-// Given k orthonormal columns in Z (m x k, row-major), write an orthonormal
-// basis for Z^perp (m x (m - k), row-major) into out_rows ((m - k) x m rows).
-inline void orthogonal_complement(const double* z, i64 m, i64 k, double* out_rows, int threads) {
-  const i64 rem = m - k;
-  if (rem <= 0) return;
-  if (k <= 0) {
-    std::fill_n(out_rows, rem * m, 0.0);
-    for (i64 i = 0; i < rem; ++i) out_rows[i * m + i] = 1.0;
-    return;
-  }
-  Buffer<double> v(k * m);
-  for (i64 j = 0; j < k; ++j) {
-    for (i64 i = 0; i < m; ++i) v[j * m + i] = z[i * k + j];
-  }
-  std::vector<double> tau(static_cast<std::size_t>(k), 0.0);
-  for (i64 j = 0; j < k; ++j) {
-    double* vj = v.data() + j * m;
-    const double alpha = vj[j];
-    const double rest = (j + 1 < m) ? squared_norm(vj + j + 1, m - j - 1) : 0.0;
-    if (rest > 0.0) {
-      const double beta = alpha > 0.0 ? -std::sqrt(alpha * alpha + rest) : std::sqrt(alpha * alpha + rest);
-      const double lead = alpha - beta;
-      vj[j] = 1.0;
-      for (i64 i = j + 1; i < m; ++i) vj[i] /= lead;
-      tau[static_cast<std::size_t>(j)] = (beta - alpha) / beta;
-      for (i64 q = j + 1; q < k; ++q) {
-        double* u = v.data() + q * m;
-        const double along = tau[static_cast<std::size_t>(j)] * dot(vj + j, u + j, m - j);
-        for (i64 i = j; i < m; ++i) u[i] -= along * vj[i];
-      }
+      });
     }
   }
-  // Apply Q = H_0 H_1 ... H_{k-1} to canonical vectors e_k .. e_{m-1}.
-  parallel_for(rem, 8, threads_for(rem * k * m, i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
-    for (i64 r = lo; r < hi; ++r) {
-      double* row = out_rows + r * m;
-      std::fill_n(row, m, 0.0);
-      row[k + r] = 1.0;
-      for (i64 j = k; j-- > 0;) {
-        const double tj = tau[static_cast<std::size_t>(j)];
-        if (tj == 0.0) continue;
-        const double* vj = v.data() + j * m;
-        const double along = tj * dot(vj + j, row + j, m - j);
-        for (i64 i = j; i < m; ++i) row[i] -= along * vj[i];
-      }
-    }
-  });
 }
 
-
-struct PeelResult {
-  std::vector<double> vals;  // kept squared singular values (not yet sorted)
-  bool is_kept = false;      // true => basis_rows holds kept orthonormal rows; false => holds null orthonormal rows
-  Buffer<double> basis_rows; // count x w, row-major
-  i64 count = 0;
-  bool ok = false;
-};
-
-// Recursively peel well-resolved strong blocks from an upper-triangular w x w
-// matrix R without ever squaring away small singular values. Each recursion
-// drops the spectral ceiling by <= eps^{1/4}, so <= 4 steps cover the entire
-// IEEE-754 working precision range [least, s_max] for any spectrum (including
-// float32 low-rank + duplicated genes, NMF factors, and multi-scale columns).
-inline PeelResult peel_triangle(const double* R, i64 w, double least, int threads, int depth = 0) {
-  PeelResult out;
-  if (w <= 0) { out.ok = true; return out; }
-  // Base case 1: small block -> exact thin_svd directly (zero approximation).
-  if (w <= 256 || depth >= 5) {
-    Buffer<double> u(w * w), v(w * w);
-    std::vector<double> s(static_cast<std::size_t>(w));
-    const i64 found = thin_svd(R, w, w, u.data(), s.data(), v.data(), threads);
-    i64 kept = 0;
-    while (kept < found && s[static_cast<std::size_t>(kept)] > least) ++kept;
-    out.vals.resize(static_cast<std::size_t>(kept));
-    for (i64 k = 0; k < kept; ++k) out.vals[static_cast<std::size_t>(k)] = s[static_cast<std::size_t>(k)] * s[static_cast<std::size_t>(k)];
-    const i64 n_null = w - kept;
-    if (kept <= n_null) {
-      out.is_kept = true;
-      out.count = kept;
-      if (kept > 0) {
-        out.basis_rows.reset(kept * w);
-        std::copy_n(v.data(), kept * w, out.basis_rows.data());
-      }
-    } else {
-      out.is_kept = false;
-      out.count = n_null;
-      if (n_null > 0) {
-        Buffer<double> vt(w * std::max<i64>(1, kept));
-        for (i64 i = 0; i < w; ++i) {
-          for (i64 k = 0; k < kept; ++k) vt[i * kept + k] = v[k * w + i];
-        }
-        out.basis_rows.reset(n_null * w);
-        orthogonal_complement(vt.data(), w, kept, out.basis_rows.data(), threads);
-      }
+// Orthonormal directions (r x d) that span m rows t (m x d), up to remainders
+// which together are no longer than `least`. Reflections turn one row after
+// another onto an axis, the longest remainder first. Overwrites t.
+inline i64 row_space(double* t, i64 m, i64 d, double least, Buffer<double>& directions, int threads) {
+  Buffer<double> reflector(std::min(m, d) * d);
+  std::vector<double> half, rest(static_cast<std::size_t>(m));
+  std::vector<i64> open(static_cast<std::size_t>(m));
+  std::iota(open.begin(), open.end(), i64{0});
+  for (i64 i = 0; i < m; ++i) rest[static_cast<std::size_t>(i)] = squared_norm(t + i * d, d);
+  i64 r = 0;
+  for (; r < std::min(m, d); ++r) {
+    double all = 0.0;
+    std::size_t pick = 0;
+    for (std::size_t q = 0; q < open.size(); ++q) {
+      const double own = rest[static_cast<std::size_t>(open[q])];
+      all += own;
+      if (own > rest[static_cast<std::size_t>(open[pick])]) pick = q;
     }
-    out.ok = true;
-    return out;
+    if (!(all > least * least)) break;
+    double* v = reflector.data() + r * d;
+    std::copy_n(t + open[pick] * d + r, d - r, v + r);
+    open.erase(open.begin() + static_cast<std::ptrdiff_t>(pick));
+    const double alpha = v[r], tail = squared_norm(v + r + 1, d - r - 1), length = std::sqrt(alpha * alpha + tail);
+    const double beta = alpha > 0.0 ? -length : length;
+    v[r] = alpha - beta;
+    half.push_back(beta * (beta - alpha));  // |v|^2 / 2
+    const i64 left = static_cast<i64>(open.size());
+    parallel_for(left, 8, threads_for(left * (d - r), i64{1} << 15, threads), [&](i64 lo, i64 hi, int) {
+      for (i64 q = lo; q < hi; ++q) {
+        const i64 i = open[static_cast<std::size_t>(q)];
+        double* row = t + i * d;
+        const double along = dot(row + r, v + r, d - r) / half.back();
+        for (i64 h = r; h < d; ++h) row[h] -= along * v[h];
+        rest[static_cast<std::size_t>(i)] = squared_norm(row + r + 1, d - r - 1);
+      }
+    });
   }
-
-  // Form G = R^T R and check well-resolved spectrum.
-  Buffer<double> g(w * w), g_copy(w * w);
-  add_scatter(w, w, [&](i64 lo, i64 hi, double* dst) { std::copy_n(R + lo * w, (hi - lo) * w, dst); }, g.data(), threads);
-  std::copy_n(g.data(), w * w, g_copy.data());
-  std::vector<double> eig(static_cast<std::size_t>(w));
-  symmetric_eigen(g_copy.data(), w, eig.data(), nullptr, threads);
-  g_copy.release();
-  const double top = eig.back();
-  if (!(top > least * least)) {
-    // Entire block is below threshold!
-    out.is_kept = true;
-    out.count = 0;
-    out.ok = true;
-    return out;
-  }
-  i64 weak = 0;
-  while (weak < w && eig[static_cast<std::size_t>(weak)] <= std::sqrt(kEps) * top) ++weak;
-  const double least2 = least * least;
-
-  // Base case 2: every direction in R is well-resolved by G = R^T R.
-  if (weak == 0) {
-    i64 n_null = 0;
-    while (n_null < w && eig[static_cast<std::size_t>(n_null)] <= least2) ++n_null;
-    out.vals.assign(eig.begin() + n_null, eig.end());
-    out.is_kept = false;
-    out.count = n_null;
-    if (n_null > 0) {
-      Buffer<double> vec(w * w);
-      symmetric_eigen(g.data(), w, eig.data(), vec.data(), threads);
-      out.basis_rows.reset(n_null * w);
-      std::copy_n(vec.data(), n_null * w, out.basis_rows.data());
-    }
-    out.ok = true;
-    return out;
-  }
-  if (weak >= w) return out;  // fallback
-
-  // Recursive Schur-complement step: split R into s_dim strong + weak directions.
-  Buffer<double> vec(w * w);
-  symmetric_eigen(g.data(), w, eig.data(), vec.data(), threads);
-  g.release();
-  const i64 s_dim = w - weak;
-  Buffer<double> P(w * w), A(w * w);
-  parallel_for(w, 16, threads, [&](i64 lo, i64 hi, int) {
+  directions.reset(std::max<i64>(1, r * d));
+  parallel_for(r, 1, threads_for(r * r * d, i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
     for (i64 i = lo; i < hi; ++i) {
-      double* row = P.data() + i * w;
-      for (i64 q = 0; q < s_dim; ++q) row[q] = vec[(weak + q) * w + i];
-      for (i64 q = 0; q < weak; ++q) row[s_dim + q] = vec[q * w + i];
-    }
-  });
-  product(R, w, w, P.data(), w, A.data(), threads);
-  Triangle tri_u(w);
-  tri_u.add(A.data(), w, threads);
-  A.release();
-  P.release();
-  const double* U = tri_u.data();
-  for (i64 i = 0; i < s_dim; ++i) {
-    if (std::fabs(U[i * w + i]) <= least) return out;
-  }
-
-  // Solve U_11 N = -U_12 (s_dim x weak) in parallel.
-  Buffer<double> Nmat(s_dim * weak);
-  parallel_for(weak, 16, threads, [&](i64 jlo, i64 jhi, int) {
-    for (i64 i = s_dim; i-- > 0;) {
-      const double diag = U[i * w + i];
-      const double* urow = U + i * w;
-      for (i64 j = jlo; j < jhi; ++j) {
-        double rhs = -urow[s_dim + j];
-        for (i64 k = i + 1; k < s_dim; ++k) rhs -= urow[k] * Nmat[k * weak + j];
-        Nmat[i * weak + j] = rhs / diag;
+      double* e = directions.data() + i * d;
+      e[i] = 1.0;
+      for (i64 k = i + 1; k-- > 0;) {
+        const double* v = reflector.data() + k * d;
+        const double along = dot(e + k, v + k, d - k) / half[static_cast<std::size_t>(k)];
+        for (i64 h = k; h < d; ++h) e[h] -= along * v[h];
       }
     }
   });
-
-  // Helper to compute exact orthonormal Q_C = orth(V_strong - N * V_weak) (s_dim x w), strictly perp to W!
-  auto build_qc = [&](Buffer<double>& Crows) -> bool {
-    Crows.reset(s_dim * w);
-    product(Nmat.data(), s_dim, weak, vec.data(), w, Crows.data(), threads);
-    parallel_for(s_dim, 4, threads, [&](i64 lo, i64 hi, int) {
-      for (i64 i = lo; i < hi; ++i) {
-        double* cr = Crows.data() + i * w;
-        const double* vs = vec.data() + (weak + i) * w;
-        for (i64 h = 0; h < w; ++h) cr[h] = vs[h] - cr[h];
-      }
-    });
-    for (i64 i = 0; i < s_dim; ++i) {
-      double* qi = Crows.data() + i * w;
-      for (int pass = 0; pass < 2; ++pass) {
-        for (i64 prev = 0; prev < i; ++prev) {
-          const double* qp = Crows.data() + prev * w;
-          const double c = dot(qp, qi, w);
-          for (i64 h = 0; h < w; ++h) qi[h] -= c * qp[h];
-        }
-      }
-      const double norm = std::sqrt(squared_norm(qi, w));
-      if (norm <= kEps) return false;
-      for (i64 h = 0; h < w; ++h) qi[h] /= norm;
-    }
-    return true;
-  };
-
-  // Shortcut: ||B||_F <= ||U_22||_F; if ||U_22||_F <= least, all weak directions are null!
-  double u22_frob2 = 0.0;
-  for (i64 i = 0; i < weak; ++i) {
-    const double* urow = U + (s_dim + i) * w + (s_dim + i);
-    u22_frob2 += squared_norm(urow, weak - i);
-  }
-  if (u22_frob2 <= least2) {
-    out.vals.assign(eig.begin() + weak, eig.end());
-    out.is_kept = true;
-    out.count = s_dim;
-    if (!build_qc(out.basis_rows)) return PeelResult{};
-    out.ok = true;
-    return out;
-  }
-
-  // Cholesky R_W^T R_W = I + N^T N = W^T W (well-conditioned: all eigenvalues >= 1).
-  Buffer<double> Rw(weak * weak);
-  add_scatter(s_dim, weak, [&](i64 lo, i64 hi, double* dst) {
-    std::copy_n(Nmat.data() + lo * weak, (hi - lo) * weak, dst);
-  }, Rw.data(), threads);
-  for (i64 i = 0; i < weak; ++i) Rw[i * weak + i] += 1.0;
-  for (i64 i = 0; i < weak; ++i) {
-    double* ri = Rw.data() + i * weak;
-    const double dval = ri[i];
-    if (!(dval > 0.0)) return out;
-    const double inv_d = 1.0 / std::sqrt(dval);
-    ri[i] = 1.0 / inv_d;
-    for (i64 j = i + 1; j < weak; ++j) ri[j] *= inv_d;
-    const i64 rem = weak - (i + 1);
-    if (rem > 0) {
-      parallel_for(rem, 16, threads_for(rem * rem, i64{1} << 16, threads), [&](i64 lo, i64 hi, int) {
-        for (i64 idx = lo; idx < hi; ++idx) {
-          const i64 rr = i + 1 + idx;
-          const double factor = ri[rr];
-          double* dst = Rw.data() + rr * weak;
-          for (i64 c = rr; c < weak; ++c) dst[c] -= factor * ri[c];
-        }
-      });
-    }
-  }
-
-  // Solve B * R_W = U_22 (upper triangular, parallel across rows).
-  Buffer<double> B(weak * weak);
-  parallel_for(weak, 8, threads, [&](i64 ilo, i64 ihi, int) {
-    for (i64 i = ilo; i < ihi; ++i) {
-      double* brow = B.data() + i * weak;
-      const double* urow = U + (s_dim + i) * w + s_dim;
-      for (i64 j = 0; j < weak; ++j) {
-        double rhs = (i <= j) ? urow[j] : 0.0;
-        for (i64 k = i; k < j; ++k) rhs -= brow[k] * Rw[k * weak + j];
-        brow[j] = rhs / Rw[j * weak + j];
-      }
-    }
-  });
-
-  // Recurse directly on B!
-  PeelResult sub = peel_triangle(B.data(), weak, least, threads, depth + 1);
-  if (!sub.ok) return out;
-  B.release();
-
-  // Combine exact kept singular values.
-  out.vals = std::move(sub.vals);
-  out.vals.insert(out.vals.end(), eig.begin() + weak, eig.end());
-
-  // Lift sub.basis_rows (k x weak) into R^w via Q_W = W R_W^{-1}:
-  // For each row v of sub.basis_rows: solve R_W y = v, then lifted = V_strong^T (N y) + V_weak^T y!
-  // (Never allocates or orthonormalizes full w x weak W or Q_W!)
-  auto lift_rows = [&](const double* sub_rows, i64 k, double* dst_rows) {
-    if (k <= 0) return;
-    // Solve R_W Y^T = sub_rows^T -> Y (k x weak, row-major).
-    Buffer<double> Y(k * weak);
-    parallel_for(k, 4, threads, [&](i64 rlo, i64 rhi, int) {
-      for (i64 r = rlo; r < rhi; ++r) {
-        const double* src = sub_rows + r * weak;
-        double* y = Y.data() + r * weak;
-        for (i64 j = weak; j-- > 0;) {
-          double rhs = src[j];
-          const double* rw_row = Rw.data() + j * weak;
-          for (i64 c = j + 1; c < weak; ++c) rhs -= rw_row[c] * y[c];
-          y[j] = rhs / rw_row[j];
-        }
-      }
-    });
-    // NY = Y * N^T (k x s_dim), then dst = NY * V_strong + Y * V_weak (k x w)!
-    Buffer<double> N_t(weak * s_dim), NY(k * s_dim), part1(k * w);
-    for (i64 i = 0; i < s_dim; ++i) {
-      for (i64 j = 0; j < weak; ++j) N_t[j * s_dim + i] = Nmat[i * weak + j];
-    }
-    product(Y.data(), k, weak, N_t.data(), s_dim, NY.data(), threads);
-    product(NY.data(), k, s_dim, vec.data() + weak * w, w, part1.data(), threads);
-    product(Y.data(), k, weak, vec.data(), w, dst_rows, threads);
-    parallel_for(k * w, 1024, threads, [&](i64 lo, i64 hi, int) {
-      for (i64 idx = lo; idx < hi; ++idx) dst_rows[idx] += part1[idx];
-    });
-  };
-
-  if (!sub.is_kept) {
-    // sub.basis_rows holds n_null orthonormal null vectors of B -> lift directly as null vectors of R!
-    out.is_kept = false;
-    out.count = sub.count;
-    if (sub.count > 0) {
-      out.basis_rows.reset(sub.count * w);
-      lift_rows(sub.basis_rows.data(), sub.count, out.basis_rows.data());
-    }
-    out.ok = true;
-    return out;
-  } else {
-    // sub.basis_rows holds kept_sub orthonormal vectors in span(Q_W); combine with Q_C!
-    const i64 total_kept = s_dim + sub.count;
-    out.is_kept = true;
-    out.count = total_kept;
-    Buffer<double> qc;
-    if (!build_qc(qc)) return PeelResult{};
-    out.basis_rows.reset(total_kept * w);
-    std::copy_n(qc.data(), s_dim * w, out.basis_rows.data());
-    if (sub.count > 0) lift_rows(sub.basis_rows.data(), sub.count, out.basis_rows.data() + s_dim * w);
-    out.ok = true;
-    return out;
-  }
-}
-
-// An orthonormal basis (r x d) of the span of m rows and their coordinates in
-// it (m x r): block Gram-Schmidt, twice. A row whose remainder still shrinks at
-// the second pass lies in the span already.
-inline i64 row_basis(const double* x, i64 m, i64 d, double* basis, Buffer<double>& coordinate, int threads) {
-  constexpr i64 kRows = 32;
-  Buffer<double> l(m * m), work(kRows * d), back(kRows * d);
-  i64 rank = 0;
-  for (i64 i0 = 0; i0 < m; i0 += kRows) {
-    const i64 have = std::min(kRows, m - i0), before = rank;
-    std::copy_n(x + i0 * d, have * d, work.data());
-    std::vector<double> size(static_cast<std::size_t>(have));
-    for (int pass = 0; pass < 2 && before; ++pass) {
-      parallel_for(have, 1, threads_for(have * before * d, i64{1} << 16, threads), [&](i64 a, i64 b, int) {
-        for (i64 i = a; i < b; ++i) {
-          double *w = work.data() + i * d, *y = back.data() + i * d;
-          std::fill(y, y + d, 0.0);
-          for (i64 q = 0; q < before; ++q) {
-            const double c = dot(w, basis + q * d, d);
-            l[(i0 + i) * m + q] += c;
-            const double* e = basis + q * d;
-            for (i64 h = 0; h < d; ++h) y[h] += c * e[h];
-          }
-          if (pass) size[static_cast<std::size_t>(i)] = std::sqrt(squared_norm(w, d));
-          for (i64 h = 0; h < d; ++h) w[h] -= y[h];
-        }
-      });
-    }
-    for (i64 i = 0; i < have; ++i) {
-      double* w = work.data() + i * d;
-      double now = std::sqrt(squared_norm(w, d)), length = now;
-      const double start_len = now;
-      bool inside = rank == d || (before && !(now > 0.5 * size[static_cast<std::size_t>(i)]));
-      for (int pass = 0; pass < 2 && rank > before && !inside; ++pass) {
-        length = now;
-        for (i64 q = before; q < rank; ++q) {
-          const double* e = basis + q * d;
-          const double c = dot(w, e, d);
-          l[(i0 + i) * m + q] += c;
-          for (i64 h = 0; h < d; ++h) w[h] -= c * e[h];
-        }
-        now = std::sqrt(squared_norm(w, d));
-      }
-      if (inside || !(now > 0.5 * length)) continue;
-      if (before && !(now > 0.5 * start_len)) {
-        for (int pass = 0; pass < 2; ++pass) {
-          length = now;
-          for (i64 q = 0; q < rank; ++q) {
-            const double* e = basis + q * d;
-            const double c = dot(w, e, d);
-            l[(i0 + i) * m + q] += c;
-            for (i64 h = 0; h < d; ++h) w[h] -= c * e[h];
-          }
-          now = std::sqrt(squared_norm(w, d));
-        }
-        if (!(now > 0.5 * length)) continue;
-      }
-      l[(i0 + i) * m + rank] = now;
-      for (i64 h = 0; h < d; ++h) basis[rank * d + h] = w[h] / now;
-      ++rank;
-    }
-  }
-  coordinate.reset(std::max<i64>(1, m * rank));
-  for (i64 i = 0; i < m; ++i) std::copy_n(l.data() + i * m, rank, coordinate.data() + i * rank);
-  return rank;
+  return r;
 }
 
 }  // namespace detail
@@ -760,191 +374,48 @@ inline i64 row_basis(const double* x, i64 m, i64 d, double* basis, Buffer<double
 // When r < d, `axes` receives r orthonormal directions as columns (d x r).
 template <class Load>
 i64 span(i64 n, i64 d, Load&& load, double* value, Buffer<double>& axes, int threads) {
-  i64 m = n, wide = d;
-  Buffer<double> basis, table;
-  auto rows = [&](i64 a, i64 b, double* out) {
-    if (!table.size()) load(a, b, out);
-    else std::copy(table.data() + a * wide, table.data() + b * wide, out);
-  };
-  if (n <= d) {
-    // Reflect the constant onto the first row, where centred rows leave
-    // nothing, and express the others in their own span.
+  const bool tall = n > d;
+  const i64 m = tall ? d : n - 1;
+  if (m <= 0) return 0;
+  Buffer<double> t, gram(m * m);
+  if (tall) {
+    add_scatter(n, d, load, gram.data(), threads);
+  } else {
+    // Reflect the constant onto the first row, where centred rows leave nothing.
     Buffer<double> x(n * d);
     load(0, n, x.data());
-    const double scale = std::sqrt(static_cast<double>(n)), pivot = 1.0 + scale;
-    std::vector<double> g(static_cast<std::size_t>(d), 0.0);
-    for (i64 i = 0; i < n; ++i) {
-      const double w = i ? 1.0 : pivot;
-      for (i64 h = 0; h < d; ++h) g[static_cast<std::size_t>(h)] += w * x[i * d + h];
-    }
-    const double half = scale * pivot;  // |w|^2 / 2
+    const double scale = std::sqrt(static_cast<double>(n)), pivot = 1.0 + scale, half = scale * pivot;
+    std::vector<double> g(x.data(), x.data() + d);
+    for (double& v : g) v *= pivot;
     for (i64 i = 1; i < n; ++i) {
-      for (i64 h = 0; h < d; ++h) x[i * d + h] -= g[static_cast<std::size_t>(h)] / half;
+      for (i64 h = 0; h < d; ++h) g[static_cast<std::size_t>(h)] += x[i * d + h];
     }
-    m = n - 1;
-    basis.reset(std::max<i64>(1, m * d));
-    wide = detail::row_basis(x.data() + d, m, d, basis.data(), table, threads);
-    if (!wide) return 0;
-  }
-  Buffer<double> gram(wide * wide), copy(wide * wide);
-  add_scatter(m, wide, rows, gram.data(), threads);
-  std::copy_n(gram.data(), wide * wide, copy.data());
-  std::vector<double> all(static_cast<std::size_t>(wide));
-  symmetric_eigen(copy.data(), wide, all.data(), nullptr, threads);
-  const double top = all.back();
-  // Squaring loses the small half of the digits. Measure the directions it
-  // cannot resolve on the rows themselves.
-  i64 weak = 0;
-  while (weak < wide && all[static_cast<std::size_t>(weak)] <= std::sqrt(kEps) * top) ++weak;
-  Buffer<double> inner;  // r x wide, directions in the coordinates of `rows`
-  i64 r = wide;
-  if (!weak) {
-    std::copy(all.begin(), all.end(), value);
-  } else {
-    copy.release();
-    // 1. Prune exact zero-variance columns (gram diagonal == 0.0 identically).
-    std::vector<i64> act;
-    act.reserve(static_cast<std::size_t>(wide));
-    for (i64 j = 0; j < wide; ++j) {
-      if (gram[j * wide + j] > 0.0) act.push_back(j);
+    t.reset(m * d);
+    for (i64 i = 0; i < m; ++i) {
+      for (i64 h = 0; h < d; ++h) t[i * d + h] = x[(i + 1) * d + h] - g[static_cast<std::size_t>(h)] / half;
     }
-    const i64 active = static_cast<i64>(act.size());
-    if (!active) return 0;
-
-    // Re-check active sub-Gram eigenvalues if any zero column was pruned.
-    Buffer<double> gram_act, vec_act;
-    std::vector<double> all_act(static_cast<std::size_t>(active));
-    i64 weak_act = weak;
-    double top_act = top;
-    if (active < wide) {
-      gram_act.reset(active * active);
-      for (i64 i = 0; i < active; ++i) {
-        const i64 ri = act[static_cast<std::size_t>(i)];
-        for (i64 j = 0; j < active; ++j) gram_act[i * active + j] = gram[ri * wide + act[static_cast<std::size_t>(j)]];
-      }
-      Buffer<double> copy_act(active * active);
-      std::copy_n(gram_act.data(), active * active, copy_act.data());
-      symmetric_eigen(copy_act.data(), active, all_act.data(), nullptr, threads);
-      top_act = all_act.back();
-      weak_act = 0;
-      while (weak_act < active && all_act[static_cast<std::size_t>(weak_act)] <= std::sqrt(kEps) * top_act) ++weak_act;
-    } else {
-      all_act = all;
-      gram_act = std::move(gram);
+    cross(t.data(), m, t.data(), m, d, gram.data(), threads);
+  }
+  std::vector<double> all(static_cast<std::size_t>(m));
+  symmetric_eigen(gram.data(), m, all.data(), nullptr, threads);
+  gram.release();
+  const double top = all.back(), least = kEps * static_cast<double>(std::min(n, d)) * std::sqrt(std::max(0.0, top));
+  if (!(top > 0.0)) return 0;
+  const i64 plain = std::count_if(all.begin(), all.end(), [&](double v) { return v > std::sqrt(kEps) * top; });
+  i64 r = m;
+  if (!tall || plain < m) {
+    // Squaring loses the small half of the digits: count the directions it
+    // cannot resolve on the rows themselves, or on a triangle made of them.
+    if (tall) {
+      t.reset(d * d);
+      detail::triangle(n, d, load, t.data(), threads);
     }
-    gram.release();
-
-    if (!weak_act) {
-      // Every non-constant column is full rank: coordinate basis on active columns is exact.
-      r = active;
-      std::copy(all_act.begin(), all_act.end(), value);
-      inner.reset(r * wide);
-      std::fill_n(inner.data(), r * wide, 0.0);
-      for (i64 i = 0; i < r; ++i) inner[i * wide + act[static_cast<std::size_t>(i)]] = 1.0;
-    } else {
-      // 2. Parallel blocked Householder QR directly on active centred rows (never squares R!).
-      detail::Triangle triangle(active);
-      const i64 batch = std::max<i64>(active, tile_rows(wide));
-      Buffer<double> x(batch * wide), xa(active < wide ? batch * active : 1);
-      for (i64 a = 0; a < m; a += batch) {
-        const i64 have = std::min(batch, m - a);
-        rows(a, a + have, x.data());
-        if (active < wide) {
-          parallel_for(have, 16, threads, [&](i64 lo, i64 hi, int) {
-            for (i64 i = lo; i < hi; ++i) {
-              const double* src = x.data() + i * wide;
-              double* dst = xa.data() + i * active;
-              for (i64 j = 0; j < active; ++j) dst[j] = src[act[static_cast<std::size_t>(j)]];
-            }
-          });
-          triangle.add(xa.data(), have, threads);
-        } else {
-          triangle.add(x.data(), have, threads);
-        }
-      }
-      x.release();
-      xa.release();
-      const double* R = triangle.data();
-
-      auto solve_full_svd = [&]() -> bool {
-        Buffer<double> u(active * active), v(active * active);
-        std::vector<double> s(static_cast<std::size_t>(active));
-        const i64 found = thin_svd(R, active, active, u.data(), s.data(), v.data(), threads);
-        if (!found) { r = 0; return true; }
-        const double least = kEps * static_cast<double>(std::min(n, d)) * s[0];
-        r = 0;
-        while (r < found && s[static_cast<std::size_t>(r)] > least) ++r;
-        if (!r) return true;
-        inner.reset(r * wide);
-        std::fill_n(inner.data(), r * wide, 0.0);
-        for (i64 i = 0; i < r; ++i) {
-          const i64 src = r - 1 - i;
-          value[i] = s[static_cast<std::size_t>(src)] * s[static_cast<std::size_t>(src)];
-          const double* vs = v.data() + src * active;
-          double* dst = inner.data() + i * wide;
-          for (i64 j = 0; j < active; ++j) dst[act[static_cast<std::size_t>(j)]] = vs[j];
-        }
-        return true;
-      };
-
-      bool done = false;
-      if (active > 256 && weak_act < active) {
-        const double least = kEps * static_cast<double>(std::min(n, d)) * std::sqrt(top_act);
-        detail::PeelResult res = detail::peel_triangle(R, active, least, threads);
-        if (res.ok) {
-          r = static_cast<i64>(res.vals.size());
-          if (!r) return 0;
-          std::sort(res.vals.begin(), res.vals.end());
-          std::copy(res.vals.begin(), res.vals.end(), value);
-          inner.reset(r * wide);
-          std::fill_n(inner.data(), r * wide, 0.0);
-          if (res.is_kept) {
-            for (i64 i = 0; i < r; ++i) {
-              const double* src = res.basis_rows.data() + i * active;
-              double* dst = inner.data() + i * wide;
-              for (i64 j = 0; j < active; ++j) dst[act[static_cast<std::size_t>(j)]] = src[j];
-            }
-          } else if (res.count == 0) {
-            for (i64 i = 0; i < r; ++i) inner[i * wide + act[static_cast<std::size_t>(i)]] = 1.0;
-          } else {
-            // res.basis_rows holds n_null orthonormal null rows -> transpose and take orthogonal complement!
-            Buffer<double> z_null(active * res.count);
-            for (i64 i = 0; i < active; ++i) {
-              for (i64 k = 0; k < res.count; ++k) z_null[i * res.count + k] = res.basis_rows[k * active + i];
-            }
-            Buffer<double> q2(r * active);
-            detail::orthogonal_complement(z_null.data(), active, res.count, q2.data(), threads);
-            for (i64 i = 0; i < r; ++i) {
-              const double* src = q2.data() + i * active;
-              double* dst = inner.data() + i * wide;
-              for (i64 j = 0; j < active; ++j) dst[act[static_cast<std::size_t>(j)]] = src[j];
-            }
-          }
-          done = true;
-        }
-      }
-            if (!done) solve_full_svd();
-      if (!r) return 0;
-    }
+    Buffer<double> directions;
+    r = detail::row_space(t.data(), m, d, least, directions, threads);
+    axes.reset(r < d ? d * r : 0);
+    if (r < d) transpose(directions.data(), r, d, axes.data(), threads);
   }
-  if (r == d) return r;
-  axes.reset(d * r);
-  if (!basis.size()) {
-    for (i64 i = 0; i < r; ++i) {
-      for (i64 h = 0; h < d; ++h) axes[h * r + i] = inner[i * d + h];
-    }
-    return r;
-  }
-  Buffer<double> out;
-  const double* from = basis.data();
-  if (inner.size()) {
-    out.reset(r * d);
-    product(inner.data(), r, wide, basis.data(), d, out.data(), threads);
-    from = out.data();
-  }
-  for (i64 i = 0; i < r; ++i) {
-    for (i64 h = 0; h < d; ++h) axes[h * r + i] = from[i * d + h];
-  }
+  for (i64 i = 0; i < r; ++i) value[i] = std::max(all[static_cast<std::size_t>(m - r + i)], least * least);
   return r;
 }
 
